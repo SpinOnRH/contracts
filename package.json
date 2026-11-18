@@ -17,7 +17,9 @@
     "deploy:mainnet": "node --import tsx script/deploy-mainnet.ts",
     "deploy:fobo": "node --import tsx script/deploy-fobo-adapter.ts",
     "test:unit": "forge test -vv --no-match-path 'test/integration/*'",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "deploy:perps": "node --import tsx script/deploy-perps.ts",
+    "perps:run": "node --import tsx script/perps-run.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

@@ -21,7 +21,12 @@ via_ir = true
 # pass the 24,576-byte limit on deployed code (EIP-170), which forge's tests do not enforce but
 # every chain does. They run a few times a day, so their gas matters little.
 additional_compiler_profiles = [{ name = "size", optimizer_runs = 200 }]
-compilation_restrictions = [{ paths = "src/positions/adapters/**", optimizer_runs = 200 }]
+compilation_restrictions = [
+  { paths = "src/positions/adapters/**", optimizer_runs = 200 },
+  # HyperEVM's fast blocks take 3,000,000 gas: a deployment must fit one. The accounts' calls are few.
+  { paths = "src/perps/**", optimizer_runs = 200 },
+  { paths = "test/perps/CoreProbe.sol", optimizer_runs = 200 },
+]
 # test/positions/CodeSize.t.sol reads the built artifacts, as the deploy script does.
 fs_permissions = [{ access = "read", path = "./out" }]
 
