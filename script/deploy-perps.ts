@@ -8,6 +8,9 @@
  *   npm run deploy:perps                 # a dry run: the plan, nothing sent
  *   npm run deploy:perps -- --send
  *
+ * A new account code, factory and adapter beside an inbox that stays: keep only "SpinPerpsInbox" in
+ * deployments/perps.json and name the earlier adapter under "retired" (it is removed from the guard).
+ *
  * Safe to run again: a contract that deployments/perps.json names and that has code is kept, and a
  * step already done is not sent again. Settings: RPC_URL (Robinhood Chain), HYPEREVM_RPC_URL (else
  * the public one), DEPLOYER_KEY (else DEPLOYER_PRIVATE_KEY): the guard's admin, and the first
@@ -86,7 +89,7 @@ const GUARD = main.contracts.SpinBotGuard!;
 const COLLECTION = main.contracts.Spinners!;
 
 const FILE = join(ROOT, "deployments", "perps.json");
-const d: Record<string, Address | Hex> = existsSync(FILE) ? JSON.parse(readFileSync(FILE, "utf8")) : {};
+const d: Record<string, Address | Hex | Address[]> = existsSync(FILE) ? JSON.parse(readFileSync(FILE, "utf8")) : {};
 const save = () => writeFileSync(FILE, `${JSON.stringify({ ...d, route: ROUTE, guard: GUARD, collection: COLLECTION }, null, 2)}\n`);
 
 type Net = typeof home;
@@ -160,5 +163,8 @@ if (adapter && factory && implementation && inbox) {
 
 console.log("5. The adapter as a venue of the guard");
 await call(home, adapter ? GUARD : undefined, A.guard.abi, "addVenue", [adapter], async () => Boolean(await read(home, GUARD, A.guard.abi, "isVenue", [adapter])));
+// An earlier adapter (deployments/perps.json "retired") is a venue no longer.
+for (const old of (d.retired as Address[] | undefined) ?? [])
+  await call(home, adapter ? GUARD : undefined, A.guard.abi, "removeVenue", [old], async () => !(await read(home, GUARD, A.guard.abi, "isVenue", [old])));
 if (sending) save();
 console.log(sending ? `done: ${FILE}` : "nothing sent (add --send)");

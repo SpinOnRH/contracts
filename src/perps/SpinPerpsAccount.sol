@@ -37,6 +37,7 @@ interface ISpinPerpsFactory {
     function relayFeeBps() external view returns (uint16);
     function relayFeeFlat() external view returns (uint64);
     function minTransfer() external view returns (uint64);
+    function gasFee() external view returns (uint64);
     function lastPingAt() external view returns (uint64);
     function admin() external view returns (address);
     function treasury() external view returns (address payable);
@@ -51,6 +52,9 @@ interface ISpinPerpsFactory {
  * Operators (set on the factory) call it. An API wallet (`setUp`) places the account's orders
  * on HyperCore; an API wallet cannot withdraw funds or send them to another account. Once the
  * factory has had no ping for `IDLE_PERIOD`, anyone can call `fromCore` and `sendHomeWhenIdle`.
+ *
+ * The operator pays this chain's gas. Each `sendHome` pays the calling operator the factory's
+ * `gasFee`, in USDC, for the gas of the account's calls.
  *
  * HyperCore applies an action after the transaction that sends it, or not at all (an account
  * that is not active, an amount above the balance): the events say what was sent.
@@ -100,6 +104,7 @@ contract SpinPerpsAccount is Withdrawable {
     event SentToSelf(uint32 sourceDex, uint32 destinationDex, uint64 amount);
     event AbstractionSet(uint8 mode);
     event SentHome(uint256 inputAmount, uint256 outputAmount);
+    event GasFeePaid(address indexed operator, uint256 amount);
 
     error AlreadyInitialized();
     error NotOperator();
@@ -196,7 +201,8 @@ contract SpinPerpsAccount is Withdrawable {
     /// chosen. `inputAmount` is at least the factory's `minTransfer`. `outputAmount` is what arrives:
     /// at most `inputAmount`, and at least `inputAmount` less the largest relay fee (the factory's
     /// `relayFeeBps` of the amount, plus its `relayFeeFlat`). The other arguments are Across's
-    /// (`depositV3`). An unfilled transfer is refunded to this contract.
+    /// (`depositV3`). An unfilled transfer is refunded to this contract. Besides `inputAmount`, the
+    /// factory's `gasFee` of USDC goes to the calling operator.
     function sendHome(
         uint256 inputAmount,
         uint256 outputAmount,
@@ -208,6 +214,11 @@ contract SpinPerpsAccount is Withdrawable {
         if (outputAmount > inputAmount) revert OutputOverInput();
         if (outputAmount < inputAmount - _maxRelayFee(inputAmount)) revert RelayFeeTooHigh();
         _sendHome(inputAmount, outputAmount, exclusiveRelayer, quoteTimestamp, fillDeadline, exclusivityParameter);
+        uint256 fee = factory.gasFee();
+        if (fee > 0) {
+            usdc.safeTransfer(msg.sender, fee);
+            emit GasFeePaid(msg.sender, fee);
+        }
     }
 
     // ── Operator, or anyone while the factory is idle ───────────────────

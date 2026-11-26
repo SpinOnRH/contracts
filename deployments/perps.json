@@ -1,8 +1,11 @@
 {
   "SpinPerpsInbox": "0xb48e9de865821fcf222e2b3599391c62941699d3",
-  "SpinPerpsAccount": "0xeed80f9f54fa75dbb391648d6a802e4932736ceb",
-  "SpinPerpsFactory": "0xe535376a47dac6f1355d38b24f86270cedc24e5b",
-  "PerpsAdapter": "0xf9428ee430dd96722115d5887fcc65b2b778acf2",
+  "retired": [
+    "0xf9428ee430dd96722115d5887fcc65b2b778acf2"
+  ],
+  "SpinPerpsAccount": "0x213d6e181048007e2da2203fa3722819d24973bc",
+  "SpinPerpsFactory": "0x9a74b2762ba7749a02ebf92106b814c358317f00",
+  "PerpsAdapter": "0x01b2c57835f2b8890dd71db31c713c8928ef82e5",
   "route": "0x210f57dc2e77479f0bcbac9423df139a9bad5cabbdc7de63f8c8f4ed1e0d7f55",
   "guard": "0xc82694a63ccf7b65d911d2ad132159f8506d439b",
   "collection": "0xcdbce79e9a7c6815e7e2926f410a92ab666fdfb5"

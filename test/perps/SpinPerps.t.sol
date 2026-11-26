@@ -406,7 +406,7 @@ contract SpinPerpsTest is Test {
     // ── Home ────────────────────────────────────────────────────────────
 
     function test_sendHome_goes_to_the_inbox_with_the_token_id_and_nowhere_else() public {
-        usdc.mint(address(perps), 100e6);
+        usdc.mint(address(perps), 100e6 + 10_000); // the transfer and the gas fee
         vm.prank(operator);
         perps.sendHome(100e6, 99_930_000, address(7), uint32(T0), uint32(T0 + 1 hours), 3);
 
@@ -470,6 +470,44 @@ contract SpinPerpsTest is Test {
         perps.sendHome(500e6, 499_399_999, address(0), 0, 0, 0);
         perps.sendHome(500e6, 499_400_000, address(0), 0, 0, 0);
         vm.stopPrank();
+    }
+
+    function test_sendHome_pays_the_operator_the_gas_fee_once_a_transfer() public {
+        usdc.mint(address(perps), 100e6);
+        assertEq(factory.gasFee(), 10_000);
+        vm.prank(operator);
+        perps.sendHome(50e6, 49_900_000, address(0), 0, 0, 0);
+        assertEq(usdc.balanceOf(operator), 10_000, "0.01 USDC to the operator that called");
+        assertEq(usdc.balanceOf(address(perps)), 50e6 - 10_000);
+        (,,,, uint256 inputAmount,,,,,,,) = spoke.last();
+        assertEq(inputAmount, 50e6, "the transfer itself is whole");
+
+        // Only with a transfer of the minimum or more: a small transfer pays no fee, because it is not sent.
+        vm.prank(operator);
+        vm.expectRevert(SpinPerpsAccount.UnderMinimum.selector);
+        perps.sendHome(1e6, 1e6, address(0), 0, 0, 0);
+        assertEq(usdc.balanceOf(operator), 10_000);
+
+        // Not enough left for the transfer and the fee: nothing is sent.
+        vm.prank(operator);
+        vm.expectRevert();
+        perps.sendHome(50e6, 49_900_000, address(0), 0, 0, 0);
+
+        // The admin sets it, and no one else; none while zero. No fee in the idle path.
+        vm.expectRevert();
+        factory.setGasFee(1);
+        vm.prank(admin);
+        factory.setGasFee(0);
+        vm.prank(operator);
+        perps.sendHome(20e6, 19_700_000, address(0), 0, 0, 0);
+        assertEq(usdc.balanceOf(operator), 10_000);
+        vm.prank(admin);
+        factory.setGasFee(10_000);
+        vm.warp(T0 + 7 days);
+        vm.prank(stranger);
+        perps.sendHomeWhenIdle(20e6);
+        assertEq(usdc.balanceOf(stranger), 0);
+        assertEq(usdc.balanceOf(operator), 10_000);
     }
 
     function test_a_flat_fee_over_the_amount_sends_nothing() public {

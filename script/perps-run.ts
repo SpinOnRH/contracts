@@ -42,9 +42,11 @@ const V3_QUOTER: Address = "0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7";
 const BUILDER: Address = "0x01cDf3f5E76E72EAC2b634535c281Ae680696B26";
 const HL = "https://api.hyperliquid.xyz";
 
-const perpsFile = JSON.parse(readFileSync(join(ROOT, "deployments", "perps.json"), "utf8")) as Record<string, Address>;
+/** PERPS_FILE names another deployment (deployments/perps-v1.json: the first one, with no gas fee). */
+const perpsFile = JSON.parse(readFileSync(join(ROOT, "deployments", setting("PERPS_FILE", "perps.json")), "utf8")) as Record<string, Address>;
 const mainFile = JSON.parse(readFileSync(join(ROOT, "deployments", "4663.json"), "utf8")) as { contracts: Record<string, Address> };
 const GUARD = mainFile.contracts.SpinBotGuard!;
+const SENDERS = (mainFile as unknown as { operators: Address[] }).operators;
 const UNISWAP = mainFile.contracts.UniswapAdapter!;
 const INBOX = perpsFile.SpinPerpsInbox!;
 const FACTORY = perpsFile.SpinPerpsFactory!;
@@ -94,6 +96,8 @@ const status = async () => {
   console.log(`  perps account on HyperCore: ${await core(account)}; API wallets ${JSON.stringify(agents)}; builder fee approved ${JSON.stringify(fee)}`);
   console.log(`  deployer ${deployer.address}: ${formatEther(await home.pub.getBalance({ address: deployer.address }))} ETH, ${formatEther(await perps.pub.getBalance({ address: deployer.address }))} HYPE; guard operator ${String(isOp)}; adapter a venue ${String(limits)}; on HyperCore: ${await core(deployer.address)}`);
   console.log(`  builder ${BUILDER} on HyperCore: ${await core(BUILDER)}`);
+  for (const lane of SENDERS)
+    console.log(`  sender ${lane}: ${formatEther(await perps.pub.getBalance({ address: lane }))} HYPE; operator of the perps factory ${String(await perps.pub.readContract({ address: FACTORY, abi: ABI.factory, functionName: "isOperator", args: [lane] }).catch(() => "?"))}`);
 };
 
 const send = async (n: Net, label: string, address: Address, a: Abi, functionName: string, args: unknown[]) => {
@@ -152,7 +156,21 @@ const arg = process.argv[3];
 if (step === "create") await send(perps, `create Spinner ${TOKEN_ID}'s perps account`, FACTORY, ABI.factory, "create", [TOKEN_ID]);
 else if (step === "operator") await send(home, "the deployer as a guard operator", GUARD, ABI.guard, "setOperator", [deployer.address, arg !== "off"]);
 else if (step === "ping") await send(perps, "ping", FACTORY, ABI.factory, "ping", []);
-else if (step === "setup") await send(perps, "setUp (a new API wallet, the builder fee)", account, ABI.account, "setUp", [privateKeyToAccount(generatePrivateKey()).address]);
+else if (step === "senders") {
+  // The production senders (deployments/4663.json) as operators of the perps factory: a setting, no money.
+  for (const lane of SENDERS)
+    if (!(await perps.pub.readContract({ address: FACTORY, abi: ABI.factory, functionName: "isOperator", args: [lane] })))
+      await send(perps, `sender ${lane} as an operator of the perps factory`, FACTORY, ABI.factory, "setOperator", [lane, true]);
+} else if (step === "fund-senders") {
+  // HYPE from the deployer to each sender, for their HyperEVM calls (money: for the holder of the deployer to run).
+  const each = parseEther(arg ?? "0.01");
+  for (const lane of SENDERS) {
+    const hash = await perps.wallet.sendTransaction({ to: lane, value: each, account: deployer, chain: perps.chain });
+    const r = await perps.pub.waitForTransactionReceipt({ hash });
+    console.log(`${formatEther(each)} HYPE to ${lane}: ${r.status}, ${hash}`);
+  }
+}
+else if (step === "setup") await send(perps, "setUp (the API wallet, the builder fee)", account, ABI.account, "setUp", [(arg as Address | undefined) ?? privateKeyToAccount(generatePrivateKey()).address]);
 else if (step === "fund-core") await usdSend(hex(setting("HYPERLIQUID_BUILDER_PRIVATE_KEY")), deployer.address, arg ?? "3");
 else if (step === "activate") await usdSend(hex(deployerKey()), account, arg ?? "1.5");
 else if (step === "buy") {
@@ -166,9 +184,25 @@ else if (step === "buy") {
   await send(perps, `toCore ${usd(amount)} USDC`, account, ABI.account, "toCore", [amount, 0]);
 } else if (step === "from-core") {
   const amount = BigInt(Math.round(Number(arg ?? "5") * 1e6));
+  // HyperCore drops a transfer over the balance without an error: refuse it here.
+  const free = Number((await info({ type: "clearinghouseState", user: account }))?.withdrawable ?? 0);
+  if (Number(usd(amount)) > free) throw new Error(`the account can withdraw ${free} USDC from perps: ask for that or less (leave a few cents for HyperCore's own fee)`);
   await send(perps, `fromCore ${usd(amount)} USDC`, account, ABI.account, "fromCore", [amount, amount]);
+} else if (step === "from-spot") {
+  // Only the second half of from-core: USDC already in the account's spot balance on HyperCore, on to HyperEVM.
+  // Hyperliquid takes 1 USDC from an account's first transfer out: ask for less than the spot balance by that and a little more.
+  const amount = BigInt(Math.round(Number(arg ?? "5") * 1e6));
+  await send(perps, `fromCore, from spot only: ${usd(amount)} USDC`, account, ABI.account, "fromCore", [0n, amount]);
+} else if (step === "to-perps") {
+  // USDC from the account's spot balance on HyperCore back to its perps balance (HyperCore's units: 8 decimals).
+  const amount = BigInt(Math.round(Number(arg ?? "1") * 1e8));
+  await send(perps, `sendToSelf spot to perps: ${Number(amount) / 1e8} USDC`, account, ABI.account, "sendToSelf", [4294967295, 0, amount]);
 } else if (step === "home") {
-  const amount = await balance(perps, USDC, account);
+  // All of it, less the gas fee that goes to the operator (none on the first deployment).
+  const fee = (await perps.pub.readContract({ address: FACTORY, abi: ABI.factory, functionName: "gasFee" }).catch(() => 0n)) as bigint;
+  const amount = (await balance(perps, USDC, account)) - fee;
+  const least = (await perps.pub.readContract({ address: FACTORY, abi: ABI.factory, functionName: "minTransfer" }).catch(() => 5_000_000n)) as bigint;
+  if (amount < least) throw new Error(`the account holds ${usd(amount + fee)} USDC on HyperEVM, under the least a transfer home sends (${usd(least)}): run from-core first, and wait a few seconds for it`);
   const q = await quote(999, 4663, USDC, USDG, amount, INBOX, encodeAbiParameters(parseAbiParameters("uint256"), [TOKEN_ID]));
   await send(perps, `sendHome ${usd(amount)} USDC`, account, ABI.account, "sendHome", [amount, q.outputAmount, q.exclusiveRelayer, q.quoteTimestamp, q.fillDeadline, q.exclusivity]);
 } else if (step === "claim") await trade("claim from the inbox", ADAPTER, perpsParams({ home: true }));

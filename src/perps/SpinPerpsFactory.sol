@@ -9,14 +9,14 @@ import {SpinPerpsAccount} from "./SpinPerpsAccount.sol";
  * @title SpinPerpsFactory
  * @notice Creates each Spinner's SpinPerpsAccount on HyperEVM, at an address fixed by the token id,
  * and holds what every account reads: the operators, the builder whose fee the accounts approve,
- * the bounds of a transfer home, and the time of the last ping.
+ * the bounds of a transfer home, the gas fee, and the time of the last ping.
  *
  * Operators and the admin ping it. Once it has had no ping for an account's `IDLE_PERIOD`, anyone
  * can bring an account's USDC home (`SpinPerpsAccount.fromCore`, `sendHomeWhenIdle`).
  *
  * Every account belongs to one collection: the one of the inbox that the accounts send home to.
  *
- * The admin sets the operators, the builder and the bounds of a transfer home, and can withdraw any ETH or ERC-20 tokens sent to
+ * The admin sets the operators, the builder, the bounds of a transfer home and the gas fee, and can withdraw any ETH or ERC-20 tokens sent to
  * this contract, to the treasury it sets only.
  */
 contract SpinPerpsFactory is AdminWithdrawable {
@@ -32,6 +32,8 @@ contract SpinPerpsFactory is AdminWithdrawable {
     uint64 public relayFeeFlat = 100_000;
     /// The least an account sends home in one transfer.
     uint64 public minTransfer = 5_000_000;
+    /// What an account's `sendHome` pays the calling operator, in USDC, for the gas of the account's calls.
+    uint64 public gasFee = 10_000;
     /// When an operator or the admin last pinged.
     uint64 public lastPingAt;
 
@@ -39,6 +41,7 @@ contract SpinPerpsFactory is AdminWithdrawable {
     event OperatorSet(address indexed operator, bool enabled);
     event BuilderSet(address builder, uint64 builderFeeRate);
     event RelayFeeSet(uint16 relayFeeBps, uint64 relayFeeFlat, uint64 minTransfer);
+    event GasFeeSet(uint64 gasFee);
     event Pinged(address indexed by);
 
     error RelayFeeOverAll();
@@ -81,6 +84,12 @@ contract SpinPerpsFactory is AdminWithdrawable {
         builder = builder_;
         builderFeeRate = builderFeeRate_;
         emit BuilderSet(builder_, builderFeeRate_);
+    }
+
+    function setGasFee(uint64 gasFee_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        gasFee = gasFee_;
+        emit GasFeeSet(gasFee_);
     }
 
     function setRelayFee(uint16 relayFeeBps_, uint64 relayFeeFlat_, uint64 minTransfer_) external {
