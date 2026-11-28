@@ -73,29 +73,29 @@ RPC_URL=https://rpc.testnet.chain.robinhood.com DEPLOYER_KEY=0x… npm run deplo
 
 `.env` is in `.gitignore`. **Do not commit it**: it holds private keys.
 
-| Setting                                                                   | Used by                                | What it is                                                                                                               |
-| ------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `RPC_URL`                                                                 | all scripts, fork tests                | The chain's RPC. Mainnet scripts and fork tests need mainnet. Testnet scripts default to Robinhood's public testnet RPC. |
-| `DEPLOYER_KEY`                                                            | all deploy scripts                     | The deploying key. It becomes the admin of what it deploys.                                                              |
-| `DEPLOYER_PRIVATE_KEY`                                                    | `deploy:mainnet`, `deploy:fobo`        | Used when `DEPLOYER_KEY` is not set.                                                                                     |
-| `ETHERSCAN_API_KEY`                                                       | `forge verify-contract`                | Etherscan V2 key. The scripts do not read it and do not verify contracts.                                                |
-| `WHITELIST_SIGNER_KEY`                                                    | `deploy:mainnet`, `sign:whitelist`     | The whitelist signer. Its address is set on the collection.                                                              |
-| `WHITELIST_SUPPLY`, `DEV_MINT`                                            | `deploy:mainnet`                       | Optional: whitelist mints in all (default 100), dev mint (default 50).                                                   |
-| `OPERATOR_MNEMONIC`, `SEND_LANES`                                         | deploy scripts (`script/operators.ts`) | The senders' keys. Index 0 and up are the guard's operators.                                                             |
-| `OPERATOR_ADDRESSES`, `OPERATOR_ADDRESS`, `OPERATOR_PRIVATE_KEY`          | deploy scripts (`script/operators.ts`) | Other ways to name the operators when there is no mnemonic.                                                              |
-| `OPERATOR_FLOAT_ETH`                                                      | deploy scripts                         | ETH each operator is topped up to (default 0.01).                                                                        |
-| `POSITIONS_OPERATOR_INDEX`, `POSITIONS_OPERATOR_ADDRESS`                  | `deploy:mainnet`, `deploy:positions`   | The positions' operator: the mnemonic at this index (default 100), or an address.                                        |
-| `SPINNERS_ADDRESS`, `TREASURY_ADDRESS`, `FEE_SPLITTER`, `POSITION_VENUES` | `deploy:positions`                     | The collection, the treasury, the optional fee receiver and the venues to deploy.                                        |
-| `SIGN_RPC_URL`                                                            | `sign:whitelist`                       | Optional: an RPC for signing only (default `RPC_URL`).                                                                   |
-| `BASE_URI`                                                                | `deploy:testnet`                       | Optional: the test collection's metadata base URI (default empty; the owner can set it later).                           |
-| `DEPLOYMENT_FILE`                                                         | testnet scripts                        | Optional: the deployment file (default `deployments/<chainId>.json`).                                                    |
+| Setting                                                                   | Used by                                           | What it is                                                                                                               |
+| ------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `RPC_URL`                                                                 | all scripts, fork tests                           | The chain's RPC. Mainnet scripts and fork tests need mainnet. Testnet scripts default to Robinhood's public testnet RPC. |
+| `DEPLOYER_KEY`                                                            | all deploy scripts                                | The deploying key. It becomes the admin of what it deploys.                                                              |
+| `DEPLOYER_PRIVATE_KEY`                                                    | `deploy:mainnet`, `deploy:fobo`, `deploy:callput` | Used when `DEPLOYER_KEY` is not set.                                                                                     |
+| `ETHERSCAN_API_KEY`                                                       | `forge verify-contract`                           | Etherscan V2 key. The scripts do not read it and do not verify contracts.                                                |
+| `WHITELIST_SIGNER_KEY`                                                    | `deploy:mainnet`, `sign:whitelist`                | The whitelist signer. Its address is set on the collection.                                                              |
+| `WHITELIST_SUPPLY`, `DEV_MINT`                                            | `deploy:mainnet`                                  | Optional: whitelist mints in all (default 100), dev mint (default 50).                                                   |
+| `OPERATOR_MNEMONIC`, `SEND_LANES`                                         | deploy scripts (`script/operators.ts`)            | The senders' keys. Index 0 and up are the guard's operators.                                                             |
+| `OPERATOR_ADDRESSES`, `OPERATOR_ADDRESS`, `OPERATOR_PRIVATE_KEY`          | deploy scripts (`script/operators.ts`)            | Other ways to name the operators when there is no mnemonic.                                                              |
+| `OPERATOR_FLOAT_ETH`                                                      | deploy scripts                                    | ETH each operator is topped up to (default 0.01).                                                                        |
+| `POSITIONS_OPERATOR_INDEX`, `POSITIONS_OPERATOR_ADDRESS`                  | `deploy:mainnet`, `deploy:positions`              | The positions' operator: the mnemonic at this index (default 100), or an address.                                        |
+| `SPINNERS_ADDRESS`, `TREASURY_ADDRESS`, `FEE_SPLITTER`, `POSITION_VENUES` | `deploy:positions`                                | The collection, the treasury, the optional fee receiver and the venues to deploy.                                        |
+| `SIGN_RPC_URL`                                                            | `sign:whitelist`                                  | Optional: an RPC for signing only (default `RPC_URL`).                                                                   |
+| `BASE_URI`                                                                | `deploy:testnet`                                  | Optional: the test collection's metadata base URI (default empty; the owner can set it later).                           |
+| `DEPLOYMENT_FILE`                                                         | testnet scripts                                   | Optional: the deployment file (default `deployments/<chainId>.json`).                                                    |
 
 Mainnet and testnet use the same names. The testnet scripts stop on mainnet (chain 4663), and the
 positions and FOBO scripts stop on all other chains.
 
 ## Deploying
 
-The mainnet scripts (`deploy:mainnet`, `deploy:positions`, `deploy:fobo`) print their plan and send
+The mainnet scripts (`deploy:mainnet`, `deploy:positions`, `deploy:fobo`, `deploy:callput`) print their plan and send
 nothing unless you add `-- --send`. **The testnet scripts send at once.** Each script is safe to run
 again: it keeps what `deployments/` lists and what has code, and it does not send a setting that is
 already in place.
