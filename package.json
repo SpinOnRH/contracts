@@ -16,6 +16,7 @@
     "deploy:positions": "node --import tsx script/deploy-positions.ts",
     "deploy:mainnet": "node --import tsx script/deploy-mainnet.ts",
     "deploy:fobo": "node --import tsx script/deploy-fobo-adapter.ts",
+    "deploy:callput": "node --import tsx script/deploy-callput.ts",
     "test:unit": "forge test -vv --no-match-path 'test/integration/*'",
     "typecheck": "tsc",
     "deploy:perps": "node --import tsx script/deploy-perps.ts",
