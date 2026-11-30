@@ -47,7 +47,8 @@ contract AtlasArbitrumForkTest is Test {
     SpinAtlasAccount account;
     address operator = makeAddr("operator");
     address payable treasury = payable(makeAddr("spin treasury for the atlas fork test"));
-    address atlasAddress = makeAddr("atlas address of 12");
+    uint256 atlasKey = 0xA71A5;
+    address atlasAddress = vm.addr(0xA71A5);
     bool on;
 
     function setUp() public {
@@ -70,9 +71,9 @@ contract AtlasArbitrumForkTest is Test {
         if (!on) return;
         vm.expectRevert(SpinAtlasAccount.NoAtlasAddress.selector);
         account.atlasSendParam(1e6);
-        // The builder's own deposit, rebuilt for its recipient: the same fields, byte for byte.
-        vm.prank(operator);
-        factory.setAtlasAddress(12, BUILDER);
+        // The builder's own deposit, rebuilt for its recipient: the same fields, byte for byte (a test
+        // key stands in for the builder's, whose key is not here: the recipient part is its address).
+        _register(12, atlasKey);
         IOFT.SendParam memory p = account.atlasSendParam(1e6);
         assertEq(p.dstEid, ATLAS_EID);
         assertEq(p.to, COMPOSER);
@@ -80,23 +81,30 @@ contract AtlasArbitrumForkTest is Test {
         assertEq(p.extraOptions, OPTIONS);
         assertEq(
             p.composeMsg,
-            hex"00000000000000000000000000000000000000000000000000000000000080eb00000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000014"
-            hex"32b92333399fb7289d3a7d93685a60cc182b2baa000000000000000000000000"
+            bytes.concat(
+                hex"00000000000000000000000000000000000000000000000000000000000080eb00000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000014",
+                abi.encodePacked(atlasAddress, bytes12(0))
+            )
         );
         assertEq(p.oftCmd, "");
-        // Set once: not changed again, by anyone.
-        vm.prank(operator);
+        // Set once: not changed again, even with a valid signature.
+        uint256 other = 0x5B1A7A5B0B12;
+        bytes memory sig = _sign(other, 12, vm.addr(other));
         vm.expectRevert(SpinAtlasFactory.AtlasAddressIsSet.selector);
-        factory.setAtlasAddress(12, atlasAddress);
-        vm.prank(makeAddr("stranger"));
-        vm.expectRevert(SpinAtlasFactory.NotOperator.selector);
-        factory.setAtlasAddress(13, atlasAddress);
+        factory.setAtlasAddress(12, vm.addr(other), sig);
+        // Without the address's own signature (an operator alone, another key, another token id), not set.
+        bytes memory wrongKey = _sign(atlasKey, 13, vm.addr(other));
+        bytes memory wrongId = _sign(other, 14, vm.addr(other));
+        vm.prank(operator);
+        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
+        factory.setAtlasAddress(13, vm.addr(other), wrongKey);
+        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
+        factory.setAtlasAddress(13, vm.addr(other), wrongId);
     }
 
     function test_deposit_swapsEthAndSendsAllTheUsdt0ToAtlas() public {
         if (!on) return;
-        vm.prank(operator);
-        factory.setAtlasAddress(12, atlasAddress);
+        _register(12, atlasKey);
         vm.deal(address(account), 0.05 ether);
         uint256 supply = USDT0.totalSupply();
         vm.recordLogs();
@@ -163,6 +171,8 @@ contract AtlasArbitrumForkTest is Test {
         if (!on) return;
         deal(address(USDT0), address(account), 50e6);
         vm.deal(address(account), 0.001 ether);
+        // An unfilled Across transfer refunded as WETH goes home too.
+        deal(WETH, address(account), 0.002 ether);
         vm.expectRevert(SpinAtlasAccount.NotIdle.selector);
         account.sendHomeWhenIdle(1);
         // The admin cannot withdraw the Spinner's ETH or USDT0.
@@ -174,8 +184,21 @@ contract AtlasArbitrumForkTest is Test {
         vm.prank(makeAddr("anyone"));
         account.sendHomeWhenIdle(1);
         assertEq(USDT0.balanceOf(address(account)), 0);
+        assertEq(IERC20(WETH).balanceOf(address(account)), 0);
         assertEq(address(account).balance, 0);
         assertGt(treasury.balance, 0);
+    }
+
+    function _sign(uint256 key, uint256 tokenId, address atlas) internal view returns (bytes memory) {
+        bytes32 digest = keccak256(
+            abi.encodePacked("\x19Ethereum Signed Message:\n32", factory.atlasAddressMessage(tokenId, atlas))
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _register(uint256 tokenId, uint256 key) internal {
+        factory.setAtlasAddress(tokenId, vm.addr(key), _sign(key, tokenId, vm.addr(key)));
     }
 
     function _contains(bytes memory hay, bytes memory needle) internal pure returns (bool) {
@@ -293,6 +316,20 @@ contract AtlasRobinhoodForkTest is Test {
         vm.expectRevert(AtlasAdapter.OutputOverInput.selector);
         adapter.plan(
             SPINNER_12_ACCOUNT, abi.encode(AtlasAdapter.Params(0.01 ether, 0.011 ether, address(0), now_, now_, 0))
+        );
+    }
+}
+
+/// The message the signer signs for a Spinner's ATLAS address (apps/signer), the same here and there.
+contract AtlasAddressMessageTest is Test {
+    function test_theSignersVector() public {
+        vm.chainId(42161);
+        SpinAtlasFactory factory = new SpinAtlasFactory(address(1), 33002, bytes32(0), 33003, "", 500, 50);
+        address f = 0x1111111111111111111111111111111111111111;
+        vm.etch(f, address(factory).code);
+        assertEq(
+            SpinAtlasFactory(f).atlasAddressMessage(12, 0x2222222222222222222222222222222222222222),
+            0xcf3eef47c6090de9006bd539e9be1c999bf1362ebcb28b72551275e8775225af
         );
     }
 }

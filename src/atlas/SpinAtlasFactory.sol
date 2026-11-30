@@ -2,6 +2,8 @@
 pragma solidity ^0.8.24;
 
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {AdminWithdrawable} from "../utils/Withdrawable.sol";
 import {SpinAtlasAccount} from "./SpinAtlasAccount.sol";
 
@@ -12,7 +14,9 @@ import {SpinAtlasAccount} from "./SpinAtlasAccount.sol";
  * deposit reaches ATLAS, the Uniswap pool fee of its swaps, the share of ETH that goes to the
  * treasury on the way home, the bounds of a transfer home, the gas fee, and the time of the last ping.
  *
- * A Spinner's ATLAS address is set once, by an operator or the admin, and cannot be changed.
+ * A Spinner's ATLAS address is set once, and cannot be changed. Anyone can set it with a signature
+ * of that address's own key over `atlasAddressMessage` (the key of the Spinner's ATLAS wallet
+ * consents to be its address).
  *
  * Operators and the admin ping it. Once it has had no ping for an account's `IDLE_PERIOD`, anyone
  * can send that account's funds home (`SpinAtlasAccount.sendHomeWhenIdle`).
@@ -62,6 +66,7 @@ contract SpinAtlasFactory is AdminWithdrawable {
     error ShareOverAll();
     error AtlasAddressIsSet();
     error ZeroAddress();
+    error BadSignature();
 
     constructor(
         address implementation_,
@@ -111,9 +116,17 @@ contract SpinAtlasFactory is AdminWithdrawable {
         emit AccountCreated(tokenId, account);
     }
 
-    /// @notice Sets `tokenId`'s ATLAS address, once.
-    function setAtlasAddress(uint256 tokenId, address atlasAddress) external operatorOrAdmin {
+    /// @notice What the key of `atlasAddress` signs (EIP-191) to be `tokenId`'s ATLAS address here.
+    function atlasAddressMessage(uint256 tokenId, address atlasAddress) public view returns (bytes32) {
+        return keccak256(abi.encode("spin.atlas.address", block.chainid, address(this), tokenId, atlasAddress));
+    }
+
+    /// @notice Sets `tokenId`'s ATLAS address, once, with the signature of that address's own key over
+    /// `atlasAddressMessage`.
+    function setAtlasAddress(uint256 tokenId, address atlasAddress, bytes calldata signature) external {
         if (atlasAddress == address(0)) revert ZeroAddress();
+        bytes32 digest = MessageHashUtils.toEthSignedMessageHash(atlasAddressMessage(tokenId, atlasAddress));
+        if (!SignatureChecker.isValidSignatureNow(atlasAddress, digest, signature)) revert BadSignature();
         if (atlasAddressOf[tokenId] != address(0)) revert AtlasAddressIsSet();
         atlasAddressOf[tokenId] = atlasAddress;
         emit AtlasAddressSet(tokenId, atlasAddress);

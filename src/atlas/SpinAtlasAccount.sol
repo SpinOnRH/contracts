@@ -21,6 +21,7 @@ interface ISwapRouter02 {
 
 interface IWETH9 {
     function withdraw(uint256 amount) external;
+    function balanceOf(address) external view returns (uint256);
 }
 
 /// LayerZero's OFT interface, as USDT0 implements it.
@@ -311,7 +312,11 @@ contract SpinAtlasAccount is Withdrawable {
 
     // ── Internal ────────────────────────────────────────────────────────
 
+    /// Unwraps any WETH this account holds (an unfilled Across transfer can be refunded as WETH), then
+    /// swaps `usdt0In` of its USDT0 (none: no swap) to at least `minEth` ETH.
     function _swapHome(uint256 usdt0In, uint256 minEth) internal {
+        uint256 wrapped = IWETH9(weth).balanceOf(address(this));
+        if (wrapped > 0) IWETH9(weth).withdraw(wrapped);
         if (usdt0In == 0) return;
         usdt0.forceApprove(address(router), usdt0In);
         uint256 out = router.exactInputSingle(
