@@ -634,4 +634,14 @@ contract AtlasAddressMessageTest is Test {
             0xcf3eef47c6090de9006bd539e9be1c999bf1362ebcb28b72551275e8775225af
         );
     }
+
+    /// The account of an agent, as the signer and the worker work it out off chain.
+    function test_theAccountVector() public {
+        SpinAtlasFactory factory = new SpinAtlasFactory(
+            0x3333333333333333333333333333333333333333, 33002, bytes32(0), 33003, "", 500
+        );
+        address f = 0x1111111111111111111111111111111111111111;
+        vm.etch(f, address(factory).code);
+        assertEq(SpinAtlasFactory(f).accountOf(12), 0x7d2f7Cf7fF25F483a9aB1B78C4CA7Ea74c50cCE0);
+    }
 }
