@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
+import {AdminWithdrawable} from "../utils/Withdrawable.sol";
+import {SpinAtlasAccount} from "./SpinAtlasAccount.sol";
+
+/**
+ * @title SpinAtlasFactory
+ * @notice Creates each Spinner's SpinAtlasAccount on Arbitrum, at an address fixed by the token id,
+ * and holds what every account reads: the operators, each Spinner's ATLAS address, where and how a
+ * deposit reaches ATLAS, the Uniswap pool fee of its swaps, the share of ETH that goes to the
+ * treasury on the way home, the bounds of a transfer home, the gas fee, and the time of the last ping.
+ *
+ * A Spinner's ATLAS address is set once, by an operator or the admin, and cannot be changed.
+ *
+ * Operators and the admin ping it. Once it has had no ping for an account's `IDLE_PERIOD`, anyone
+ * can send that account's funds home (`SpinAtlasAccount.sendHomeWhenIdle`).
+ *
+ * The admin sets the operators and the settings, and can withdraw any ETH or ERC-20 tokens sent to
+ * this contract, to the treasury it sets only.
+ */
+contract SpinAtlasFactory is AdminWithdrawable {
+    /// The SpinAtlasAccount every account is a minimal proxy of.
+    address public immutable implementation;
+
+    mapping(address => bool) public isOperator;
+    /// Token id => the Spinner's ATLAS address (its wallet's Main account). Set once.
+    mapping(uint256 => address) public atlasAddressOf;
+
+    /// Where USDT0's transfer goes: ATLAS's LayerZero endpoint id, its deposit composer, the ATLAS
+    /// chain id its message names, and the LayerZero options of the transfer.
+    uint32 public atlasEid;
+    bytes32 public atlasComposer;
+    uint32 public atlasChainId;
+    bytes public atlasOptions;
+    /// The fee tier of the Uniswap pool of WETH and USDT0 the accounts swap in.
+    uint24 public poolFee;
+    /// The share of the ETH an account sends home that goes to the treasury, in basis points.
+    uint16 public homeFeeBps;
+    /// The most a transfer home gives up to its relayer: `relayFeeBps` of the amount, plus `relayFeeFlat` (wei).
+    uint16 public relayFeeBps = 100;
+    uint64 public relayFeeFlat = 0.0001 ether;
+    /// The least ETH an account sends home in one transfer (after the treasury's share).
+    uint64 public minTransfer = 0.002 ether;
+    /// What each operator call of an account pays the operator, in wei, for the gas of the account's calls.
+    uint64 public gasFee;
+    /// When an operator or the admin last pinged.
+    uint64 public lastPingAt;
+
+    event AccountCreated(uint256 indexed tokenId, address account);
+    event OperatorSet(address indexed operator, bool enabled);
+    event AtlasAddressSet(uint256 indexed tokenId, address atlasAddress);
+    event AtlasSet(uint32 eid, bytes32 composer, uint32 chainId, bytes options);
+    event PoolFeeSet(uint24 poolFee);
+    event HomeFeeSet(uint16 homeFeeBps);
+    event RelayFeeSet(uint16 relayFeeBps, uint64 relayFeeFlat, uint64 minTransfer);
+    event GasFeeSet(uint64 gasFee);
+    event Pinged(address indexed by);
+
+    error NotOperator();
+    error ShareOverAll();
+    error AtlasAddressIsSet();
+    error ZeroAddress();
+
+    constructor(
+        address implementation_,
+        uint32 atlasEid_,
+        bytes32 atlasComposer_,
+        uint32 atlasChainId_,
+        bytes memory atlasOptions_,
+        uint24 poolFee_,
+        uint16 homeFeeBps_
+    ) {
+        if (homeFeeBps_ > 10_000) revert ShareOverAll();
+        implementation = implementation_;
+        atlasEid = atlasEid_;
+        atlasComposer = atlasComposer_;
+        atlasChainId = atlasChainId_;
+        atlasOptions = atlasOptions_;
+        poolFee = poolFee_;
+        homeFeeBps = homeFeeBps_;
+        lastPingAt = uint64(block.timestamp);
+        emit AtlasSet(atlasEid_, atlasComposer_, atlasChainId_, atlasOptions_);
+        emit PoolFeeSet(poolFee_);
+        emit HomeFeeSet(homeFeeBps_);
+    }
+
+    modifier operatorOrAdmin() {
+        if (!isOperator[msg.sender] && msg.sender != admin) revert NotOperator();
+        _;
+    }
+
+    /// @notice Says the operators are at work: the accounts stay closed to everyone else for another idle period.
+    function ping() external operatorOrAdmin {
+        lastPingAt = uint64(block.timestamp);
+        emit Pinged(msg.sender);
+    }
+
+    /// @notice The address of `tokenId`'s account, created or not.
+    function accountOf(uint256 tokenId) public view returns (address) {
+        return Clones.predictDeterministicAddress(implementation, bytes32(tokenId));
+    }
+
+    /// @notice Creates `tokenId`'s account if it does not exist yet. Anyone can call it.
+    function create(uint256 tokenId) external returns (address account) {
+        account = accountOf(tokenId);
+        if (account.code.length > 0) return account;
+        Clones.cloneDeterministic(implementation, bytes32(tokenId));
+        SpinAtlasAccount(payable(account)).initialize(tokenId);
+        emit AccountCreated(tokenId, account);
+    }
+
+    /// @notice Sets `tokenId`'s ATLAS address, once.
+    function setAtlasAddress(uint256 tokenId, address atlasAddress) external operatorOrAdmin {
+        if (atlasAddress == address(0)) revert ZeroAddress();
+        if (atlasAddressOf[tokenId] != address(0)) revert AtlasAddressIsSet();
+        atlasAddressOf[tokenId] = atlasAddress;
+        emit AtlasAddressSet(tokenId, atlasAddress);
+    }
+
+    function setOperator(address operator, bool enabled) external {
+        if (msg.sender != admin) revert NotAdmin();
+        isOperator[operator] = enabled;
+        emit OperatorSet(operator, enabled);
+    }
+
+    function setAtlas(uint32 eid, bytes32 composer, uint32 chainId, bytes calldata options) external {
+        if (msg.sender != admin) revert NotAdmin();
+        atlasEid = eid;
+        atlasComposer = composer;
+        atlasChainId = chainId;
+        atlasOptions = options;
+        emit AtlasSet(eid, composer, chainId, options);
+    }
+
+    function setPoolFee(uint24 poolFee_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        poolFee = poolFee_;
+        emit PoolFeeSet(poolFee_);
+    }
+
+    function setHomeFee(uint16 homeFeeBps_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        if (homeFeeBps_ > 10_000) revert ShareOverAll();
+        homeFeeBps = homeFeeBps_;
+        emit HomeFeeSet(homeFeeBps_);
+    }
+
+    function setRelayFee(uint16 relayFeeBps_, uint64 relayFeeFlat_, uint64 minTransfer_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        if (relayFeeBps_ > 10_000) revert ShareOverAll();
+        relayFeeBps = relayFeeBps_;
+        relayFeeFlat = relayFeeFlat_;
+        minTransfer = minTransfer_;
+        emit RelayFeeSet(relayFeeBps_, relayFeeFlat_, minTransfer_);
+    }
+
+    function setGasFee(uint64 gasFee_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        gasFee = gasFee_;
+        emit GasFeeSet(gasFee_);
+    }
+}

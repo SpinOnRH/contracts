@@ -25,6 +25,8 @@ compilation_restrictions = [
   { paths = "src/positions/adapters/**", optimizer_runs = 200 },
   # HyperEVM's fast blocks take 3,000,000 gas: a deployment must fit one. The accounts' calls are few.
   { paths = "src/perps/**", optimizer_runs = 200 },
+  # The ATLAS accounts' calls are few, as the perps accounts'.
+  { paths = "src/atlas/**", optimizer_runs = 200 },
   { paths = "test/perps/CoreProbe.sol", optimizer_runs = 200 },
 ]
 # test/positions/CodeSize.t.sol reads the built artifacts, as the deploy script does.
