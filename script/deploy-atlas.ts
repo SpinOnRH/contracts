@@ -11,8 +11,8 @@
  *
  * Safe to run again: a contract that deployments/atlas.json names and that has code is kept, and a
  * step already done is not sent again. Settings: RPC_URL (Robinhood Chain), ARBITRUM_RPC_URL (else
- * the public one), DEPLOYER_KEY (else DEPLOYER_PRIVATE_KEY): the guard's admin, and the first
- * operator on Arbitrum; ATLAS_REGISTRAR: the address of the signer service's registrar key (its
+ * the public one), DEPLOYER_KEY (else DEPLOYER_PRIVATE_KEY): the guard's admin, and an operator on
+ * Arbitrum with the senders' operator keys (SENDER_OPERATORS); ATLAS_REGISTRAR: the address of the signer service's registrar key (its
  * `/registrar`), set on the factory when given (no ATLAS address can be set before it is).
  *
  * After it: one transfer of the least amount each way, with one Spinner, before any other use.
@@ -75,6 +75,8 @@ const KNOWN: { id: bigint; account: Address } = { id: 12n, account: "0x0B97bE2c4
 const sending = process.argv.includes("--send");
 const deployer = privateKeyToAccount(hex(deployerKey()));
 const registrar = setting("ATLAS_REGISTRAR", "") as Address | "";
+/** The senders' operator keys, lane 0 and lane 1 (the worker's OPERATOR_MNEMONIC, address indexes 0 and 1). */
+const SENDER_OPERATORS: Address[] = ["0xc7c9b132dadfa7c13a6cfcfd2f7cd766f5e950e1", "0x76b6465cdac39addc1f647f4eafc0f7f92c637e1"];
 const net = (id: number, name: string, rpc: string) => {
   const chain = defineChain({ id, name, nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpc] } } });
   return {
@@ -189,9 +191,11 @@ const factory =
   (await deploy(arb, "SpinAtlasFactory", A.factory, [implementation, ATLAS_EID, pad(ATLAS_COMPOSER, { size: 32 }), ATLAS_CHAIN, ATLAS_OPTIONS, POOL_FEE]));
 if (!implementation || !factory) console.log("  (the factory and what follows need the addresses above: sent with --send)");
 await call(arb, factory, A.factory.abi, "setTreasury", [TREASURY], async () => same(await read(arb, factory!, A.factory.abi, "treasury"), TREASURY));
-await call(arb, factory, A.factory.abi, "setOperator", [deployer.address, true], async () =>
-  Boolean(await read(arb, factory!, A.factory.abi, "isOperator", [deployer.address])),
-);
+// The deployer, and the senders' operator keys (one per lane), which send each deposit and transfer home.
+for (const operator of [deployer.address, ...SENDER_OPERATORS])
+  await call(arb, factory, A.factory.abi, "setOperator", [operator, true], async () =>
+    Boolean(await read(arb, factory!, A.factory.abi, "isOperator", [operator])),
+  );
 if (registrar)
   await call(arb, factory, A.factory.abi, "setRegistrar", [registrar], async () => same(await read(arb, factory!, A.factory.abi, "registrar"), registrar));
 else console.log("  setRegistrar: ATLAS_REGISTRAR is not set (no ATLAS address can be set until it is)");
