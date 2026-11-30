@@ -40,6 +40,20 @@ abstract contract AtlasRegistration is Test {
     }
 }
 
+/// An operator that is a contract: two deposits for Spinner 12 in one transaction, and what each paid it back.
+contract DepositTwice {
+    receive() external payable {}
+
+    function run(SpinAtlasFactory factory) external returns (uint256 first, uint256 second) {
+        uint256 a = address(this).balance;
+        factory.deposit(12, 0.01 ether, 1, 0.001 ether, "");
+        first = address(this).balance - a;
+        a = address(this).balance;
+        factory.deposit(12, 0.01 ether, 1, 0.001 ether, "");
+        second = address(this).balance - a;
+    }
+}
+
 /**
  * The ATLAS accounts on an Arbitrum fork, against the real Uniswap router, USDT0's OFT, Across's
  * SpokePool and Chainlink's ETH / USD feed. The way in sends exactly the transfer LayerZero's Value
@@ -167,7 +181,7 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
     function test_deposit_unwrapsWhatAcrossPaid_swapsAtTheMarket_andSendsAllTheUsdt0ToAtlas() public {
         if (!on) return;
         _register();
-        factory.setGasFee(0.00002 ether);
+        vm.txGasPrice(0.02 gwei);
         // Across pays a contract in WETH.
         deal(WETH, address(account), 0.05 ether);
         uint256 supply = USDT0.totalSupply();
@@ -175,7 +189,7 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
         vm.recordLogs();
         vm.prank(operator);
         uint256 operatorBefore = operator.balance;
-        (uint256 sent, uint256 lzFee) = account.deposit(0.04 ether, 1, 0.001 ether);
+        (uint256 sent, uint256 lzFee) = factory.deposit(12, 0.04 ether, 1, 0.001 ether, "");
         // The swap is at the market: at least Chainlink's price less 1%, and not far above it.
         assertGe(sent, floor);
         assertLt(sent, (floor * 103) / 100);
@@ -183,9 +197,12 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
         assertEq(IERC20(WETH).balanceOf(address(account)), 0);
         assertEq(supply - USDT0.totalSupply(), sent, "USDT0 left Arbitrum");
         assertGt(lzFee, 0);
-        assertEq(address(account).balance, 0.01 ether - lzFee - 0.00002 ether);
-        // The deposit paid the operator the factory's gas fee, once.
-        assertEq(operator.balance - operatorBefore, 0.00002 ether);
+        // The operator was paid back its gas: about 730,000 units at 0.02 gwei, from the account's other ETH.
+        uint256 refund = operator.balance - operatorBefore;
+        emit log_named_uint("a deposit's gas paid back to the operator, wei", refund);
+        assertGt(refund, 500_000 * 0.02 gwei);
+        assertLt(refund, 1_200_000 * 0.02 gwei);
+        assertEq(address(account).balance, 0.01 ether - lzFee - refund);
         assertEq(USDT0.allowance(address(account), address(OFT)), 0);
         // The LayerZero packet carries the recipient.
         Vm.Log[] memory logs = vm.getRecordedLogs();
@@ -200,26 +217,29 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
         if (!on) return;
         _register();
         vm.deal(address(account), 0.05 ether);
-        vm.expectRevert(SpinAtlasAccount.NotOperator.selector);
+        vm.expectRevert(SpinAtlasFactory.NotOperator.selector);
+        factory.deposit(12, 0.04 ether, 1, 0.001 ether, "");
+        vm.prank(operator);
+        vm.expectRevert(SpinAtlasAccount.NotFactory.selector);
         account.deposit(0.04 ether, 1, 0.001 ether);
         vm.startPrank(operator);
         // Less than the least transfer: an operator call pays a gas fee, so each must move something.
         vm.expectRevert(SpinAtlasAccount.UnderMinimum.selector);
-        account.deposit(0.001 ether, 1, 0.001 ether);
+        factory.deposit(12, 0.001 ether, 1, 0.001 ether, "");
         // A LayerZero fee above what the operator allows.
         vm.expectRevert(SpinAtlasAccount.LzFeeTooHigh.selector);
-        account.deposit(0.04 ether, 1, 1);
+        factory.deposit(12, 0.04 ether, 1, 1, "");
         // The caller's own minimum, above the market.
         vm.expectRevert();
-        account.deposit(0.04 ether, 1_000e6, 0.001 ether);
+        factory.deposit(12, 0.04 ether, 1_000e6, 0.001 ether, "");
         // A market 5% under Chainlink's price (a moved pool): the swap is refused whatever the caller asks.
         _mockPrice(10_500, 60);
         vm.expectRevert();
-        account.deposit(0.04 ether, 1, 0.001 ether);
+        factory.deposit(12, 0.04 ether, 1, 0.001 ether, "");
         // A price older than the factory takes.
         _mockPrice(10_000, 4 hours);
         vm.expectRevert(SpinAtlasAccount.StalePrice.selector);
-        account.deposit(0.04 ether, 1, 0.001 ether);
+        factory.deposit(12, 0.04 ether, 1, 0.001 ether, "");
         vm.stopPrank();
         assertEq(address(account).balance, 0.05 ether, "nothing left the account");
     }
@@ -231,15 +251,18 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
         uint256 floor = account.minEthFor(100e6);
         uint32 t = uint32(block.timestamp);
         vm.recordLogs();
-        factory.setGasFee(0.00002 ether);
+        vm.txGasPrice(0.02 gwei);
         uint256 operatorBefore = operator.balance;
         vm.prank(operator);
-        account.sendHome(100e6, 1, 0.02 ether, 0.01992 ether, address(0), t, t + 3600, 0);
-        assertEq(operator.balance, operatorBefore, "the way home pays the operator nothing");
+        factory.sendHome(12, 100e6, 1, 0.02 ether, 0.01992 ether, address(0), t, t + 3600, 0);
+        uint256 refund = operator.balance - operatorBefore;
+        emit log_named_uint("a transfer home's gas paid back to the operator, wei", refund);
+        assertGt(refund, 0);
+        assertLt(refund, 2_000_000 * 0.02 gwei);
         assertEq(USDT0.balanceOf(address(account)), 0);
-        // The swap's ETH less what went home stays for the next transfer; nothing goes to the treasury here.
-        assertGe(address(account).balance + 0.02 ether, floor);
-        assertLt(address(account).balance + 0.02 ether, (floor * 103) / 100);
+        // The swap's ETH less what went home and the gas stays for the next transfer; nothing goes to the treasury here.
+        assertGe(address(account).balance + 0.02 ether + refund, floor);
+        assertLt(address(account).balance + 0.02 ether + refund, (floor * 103) / 100);
         assertEq(treasury.balance, 0);
         // Across's deposit names Spinner 12's account on its home chain.
         Vm.Log[] memory logs = vm.getRecordedLogs();
@@ -259,24 +282,27 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
         deal(address(USDT0), address(account), 100e6);
         vm.deal(address(account), 0.01 ether);
         uint32 t = uint32(block.timestamp);
-        vm.expectRevert(SpinAtlasAccount.NotOperator.selector);
+        vm.prank(operator);
+        vm.expectRevert(SpinAtlasAccount.NotFactory.selector);
         account.sendHome(0, 0, 0.004 ether, 0.0039 ether, address(0), t, t + 3600, 0);
+        vm.expectRevert(SpinAtlasFactory.NotOperator.selector);
+        factory.sendHome(12, 0, 0, 0.004 ether, 0.0039 ether, address(0), t, t + 3600, 0);
         vm.startPrank(operator);
         vm.expectRevert(SpinAtlasAccount.OutputOverInput.selector);
-        account.sendHome(0, 0, 0.004 ether, 0.0041 ether, address(0), t, t + 3600, 0);
+        factory.sendHome(12, 0, 0, 0.004 ether, 0.0041 ether, address(0), t, t + 3600, 0);
         vm.expectRevert(SpinAtlasAccount.RelayFeeTooHigh.selector);
-        account.sendHome(0, 0, 0.004 ether, 0.003 ether, address(0), t, t + 3600, 0);
+        factory.sendHome(12, 0, 0, 0.004 ether, 0.003 ether, address(0), t, t + 3600, 0);
         vm.expectRevert(SpinAtlasAccount.UnderMinimum.selector);
-        account.sendHome(0, 0, 0.001 ether, 0.001 ether, address(0), t, t + 3600, 0);
+        factory.sendHome(12, 0, 0, 0.001 ether, 0.001 ether, address(0), t, t + 3600, 0);
         // The bound on the relay fee: 0.3% and 0.00003 ETH. And Across has at least 10 minutes to fill.
         vm.expectRevert(SpinAtlasAccount.RelayFeeTooHigh.selector);
-        account.sendHome(0, 0, 0.008 ether, 0.00794 ether, address(0), t, t + 3600, 0);
+        factory.sendHome(12, 0, 0, 0.008 ether, 0.00794 ether, address(0), t, t + 3600, 0);
         vm.expectRevert(SpinAtlasAccount.FillTooSoon.selector);
-        account.sendHome(0, 0, 0.008 ether, 0.00795 ether, address(0), t, t + 60, 0);
+        factory.sendHome(12, 0, 0, 0.008 ether, 0.00795 ether, address(0), t, t + 60, 0);
         // A market 5% under Chainlink's price: the swap home is refused whatever the caller asks.
         _mockPrice(9_500, 60);
         vm.expectRevert();
-        account.sendHome(100e6, 1, 0.004 ether, 0.0039 ether, address(0), t, t + 3600, 0);
+        factory.sendHome(12, 100e6, 1, 0.004 ether, 0.0039 ether, address(0), t, t + 3600, 0);
         vm.stopPrank();
         assertEq(USDT0.balanceOf(address(account)), 100e6);
     }
@@ -334,6 +360,70 @@ contract AtlasArbitrumForkTest is AtlasRegistration {
             }
         }
         assertGe(input, floor);
+    }
+
+    function test_aDepositCreatesTheAccountAndRegistersIt_andAllIsPaidBack() public {
+        if (!on) return;
+        // Spinner 13 has no account and no ATLAS address yet; ETH from Across waits at its address.
+        address thirteen = factory.accountOf(13);
+        assertEq(thirteen.code.length, 0);
+        deal(WETH, thirteen, 0.02 ether);
+        vm.deal(thirteen, 0.002 ether);
+        bytes memory registration = abi.encode(atlasAddress, _sign(factory, registrarKey, 13, atlasAddress));
+        vm.txGasPrice(0.02 gwei);
+        uint256 operatorBefore = operator.balance;
+        vm.prank(operator);
+        factory.deposit(13, 0.015 ether, 1, 0.001 ether, registration);
+        assertGt(thirteen.code.length, 0, "created");
+        assertEq(factory.atlasAddressOf(13), atlasAddress, "registered");
+        uint256 withCreation = operator.balance - operatorBefore;
+        // A wrong registration for an address already set is ignored: the deposit goes to the set address.
+        bytes memory other = abi.encode(vm.addr(0xB0B5EC0), _sign(factory, registrarKey, 13, vm.addr(0xB0B5EC0)));
+        deal(WETH, thirteen, 0.01 ether);
+        operatorBefore = operator.balance;
+        vm.prank(operator);
+        factory.deposit(13, 0.008 ether, 1, 0.001 ether, other);
+        assertEq(factory.atlasAddressOf(13), atlasAddress);
+        // The first deposit paid back the creation and the registration too: about 100,000 units more.
+        assertGt(
+            withCreation, operator.balance - operatorBefore + 60_000 * 0.02 gwei, "the creation and the registration"
+        );
+        // A deposit with no registration, for an address not set, is refused.
+        address fourteen = factory.accountOf(14);
+        vm.deal(fourteen, 0.01 ether);
+        vm.prank(operator);
+        vm.expectRevert(SpinAtlasAccount.NoAtlasAddress.selector);
+        factory.deposit(14, 0.005 ether, 1, 0.001 ether, "");
+    }
+
+    function test_theParentChainsFeeIsPaidBackOnceATransaction_andTheCapsHold() public {
+        if (!on) return;
+        _register();
+        vm.deal(address(account), 0.05 ether);
+        vm.txGasPrice(0.02 gwei);
+        // A parent-chain fee of 0.00005 ETH for the transaction.
+        vm.mockCall(
+            0x000000000000000000000000000000000000006C,
+            abi.encodeWithSignature("getCurrentTxL1GasFees()"),
+            abi.encode(uint256(0.00005 ether))
+        );
+        // Two deposits in one transaction (an operator's contract, or an EIP-7702 wallet): the fee is paid back once.
+        DepositTwice twice = new DepositTwice();
+        factory.setOperator(address(twice), true);
+        (uint256 first, uint256 second) = twice.run(factory);
+        assertGt(first, second + 0.00004 ether, "the parent fee in the first call only");
+        // In the next transaction, it is paid back again.
+        uint256 a = operator.balance;
+        vm.prank(operator);
+        factory.deposit(12, 0.01 ether, 1, 0.001 ether, "");
+        assertGt(operator.balance - a, 0.00005 ether);
+        // A gas price above the cap is paid back at the cap; a refund above the largest is cut to it.
+        factory.setGasCaps(0.01 gwei, 0.00001 ether, 60_000);
+        vm.txGasPrice(5 gwei);
+        a = operator.balance;
+        vm.prank(operator);
+        factory.deposit(12, 0.01 ether, 1, 0.001 ether, "");
+        assertEq(operator.balance - a, 0.00001 ether);
     }
 
     function test_idle_dustDoesNotStopTheEthFromGoingHome() public {

@@ -18,8 +18,14 @@ import {SpinAtlasAccount} from "./SpinAtlasAccount.sol";
  * registrar's signature over `atlasAddressMessage`: the registrar is the key that knows every
  * Spinner's ATLAS address, and no operator holds it.
  *
- * Operators and the admin ping it. Once it has had no ping for an account's `IDLE_PERIOD`, anyone
- * can send that account's funds home (`SpinAtlasAccount.sendHomeWhenIdle`).
+ * Operators call the accounts through it (`deposit`, `sendHome`): it creates an account and sets its
+ * ATLAS address when a deposit needs it, measures the gas of the whole call, and the account pays
+ * it back to the operator: at most `maxGasPrice` a unit of gas, plus the parent chain's fee of the
+ * transaction, which is paid back once in a transaction whatever its number of calls; at most
+ * `maxGasRefund` a call.
+ *
+ * An operator's call is also a ping, as `ping` is. Once it has had no ping for an account's
+ * `IDLE_PERIOD`, anyone can send that account's funds home (`SpinAtlasAccount.sendHomeWhenIdle`).
  *
  * The admin sets the operators and the settings, and can withdraw any ETH or ERC-20 tokens sent to
  * this contract, to the treasury it sets only.
@@ -51,8 +57,11 @@ contract SpinAtlasFactory is AdminWithdrawable {
     uint64 public relayFeeFlat = 0.00003 ether;
     /// The least ETH an account swaps to USDT0, and the least it sends home, in one call.
     uint64 public minTransfer = 0.004 ether;
-    /// What a deposit pays the calling operator, in wei, for the gas of the account's calls in and home.
-    uint64 public gasFee;
+    /// The most a unit of gas is paid back at, the most one call is paid back, and the gas of a call
+    /// outside what is measured (the transaction's base cost, its calldata, the payment back).
+    uint64 public maxGasPrice = 0.1 gwei;
+    uint64 public maxGasRefund = 0.0002 ether;
+    uint32 public gasOverhead = 60_000;
     /// When an operator or the admin last pinged.
     uint64 public lastPingAt;
 
@@ -64,7 +73,7 @@ contract SpinAtlasFactory is AdminWithdrawable {
     event SwapBoundsSet(uint16 maxSlippageBps, uint32 priceMaxAge);
     event RegistrarSet(address registrar);
     event RelayFeeSet(uint16 relayFeeBps, uint64 relayFeeFlat, uint64 minTransfer);
-    event GasFeeSet(uint64 gasFee);
+    event GasCapsSet(uint64 maxGasPrice, uint64 maxGasRefund, uint32 gasOverhead);
     event Pinged(address indexed by);
 
     error NotOperator();
@@ -72,6 +81,11 @@ contract SpinAtlasFactory is AdminWithdrawable {
     error AtlasAddressIsSet();
     error ZeroAddress();
     error BadSignature();
+
+    /// ArbGasInfo: the current transaction's parent-chain fee, on Arbitrum chains.
+    address private constant ARB_GAS_INFO = 0x000000000000000000000000000000000000006C;
+    /// The transient slot that says this transaction's parent-chain fee was paid back already.
+    bytes32 private constant PARENT_FEE_PAID = keccak256("spin.atlas.parentFeePaid");
 
     constructor(
         address implementation_,
@@ -92,6 +106,12 @@ contract SpinAtlasFactory is AdminWithdrawable {
         emit PoolFeeSet(poolFee_);
         emit SwapBoundsSet(maxSlippageBps, priceMaxAge);
         emit RelayFeeSet(relayFeeBps, relayFeeFlat, minTransfer);
+        emit GasCapsSet(maxGasPrice, maxGasRefund, gasOverhead);
+    }
+
+    modifier onlyOperator() {
+        if (!isOperator[msg.sender]) revert NotOperator();
+        _;
     }
 
     modifier operatorOrAdmin() {
@@ -105,13 +125,70 @@ contract SpinAtlasFactory is AdminWithdrawable {
         emit Pinged(msg.sender);
     }
 
+    // ── Operator ────────────────────────────────────────────────────────
+
+    /// @notice `tokenId`'s account deposits to ATLAS (`SpinAtlasAccount.deposit`), and pays back the
+    /// gas of the whole call. Creates the account if it does not exist yet, and sets its ATLAS address
+    /// with `registration` (abi.encode(atlasAddress, the registrar's signature)) if it is not set yet;
+    /// an empty `registration` sets nothing.
+    function deposit(uint256 tokenId, uint256 ethIn, uint256 minUsdt0, uint256 maxLzFee, bytes calldata registration)
+        external
+        onlyOperator
+        returns (uint256 sent, uint256 lzFee)
+    {
+        uint256 gasAtStart = gasleft();
+        SpinAtlasAccount account = SpinAtlasAccount(payable(create(tokenId)));
+        if (registration.length > 0 && atlasAddressOf[tokenId] == address(0)) {
+            (address atlasAddress, bytes memory signature) = abi.decode(registration, (address, bytes));
+            _setAtlasAddress(tokenId, atlasAddress, signature);
+        }
+        (sent, lzFee) = account.deposit(ethIn, minUsdt0, maxLzFee);
+        _operatorDone(account, gasAtStart);
+    }
+
+    /// @notice `tokenId`'s account sends ETH home (`SpinAtlasAccount.sendHome`), and pays back the gas
+    /// of the whole call.
+    function sendHome(
+        uint256 tokenId,
+        uint256 usdt0In,
+        uint256 minEth,
+        uint256 inputAmount,
+        uint256 outputAmount,
+        address exclusiveRelayer,
+        uint32 quoteTimestamp,
+        uint32 fillDeadline,
+        uint32 exclusivityParameter
+    ) external onlyOperator {
+        uint256 gasAtStart = gasleft();
+        SpinAtlasAccount account = SpinAtlasAccount(payable(create(tokenId)));
+        account.sendHome(
+            usdt0In,
+            minEth,
+            inputAmount,
+            outputAmount,
+            exclusiveRelayer,
+            quoteTimestamp,
+            fillDeadline,
+            exclusivityParameter
+        );
+        _operatorDone(account, gasAtStart);
+    }
+
+    /// @notice What an operator's call of `gasUsed` gas is paid back, with `parentFee` of the parent
+    /// chain's: at most `maxGasPrice` a unit, at most `maxGasRefund` in all.
+    function gasRefund(uint256 gasUsed, uint256 parentFee) public view returns (uint256 refund) {
+        uint256 price = tx.gasprice < maxGasPrice ? tx.gasprice : maxGasPrice;
+        refund = (gasUsed + gasOverhead) * price + parentFee;
+        if (refund > maxGasRefund) refund = maxGasRefund;
+    }
+
     /// @notice The address of `tokenId`'s account, created or not.
     function accountOf(uint256 tokenId) public view returns (address) {
         return Clones.predictDeterministicAddress(implementation, bytes32(tokenId));
     }
 
     /// @notice Creates `tokenId`'s account if it does not exist yet. Anyone can call it.
-    function create(uint256 tokenId) external returns (address account) {
+    function create(uint256 tokenId) public returns (address account) {
         account = accountOf(tokenId);
         if (account.code.length > 0) return account;
         Clones.cloneDeterministic(implementation, bytes32(tokenId));
@@ -127,6 +204,10 @@ contract SpinAtlasFactory is AdminWithdrawable {
     /// @notice Sets `tokenId`'s ATLAS address, once, with the registrar's signature over
     /// `atlasAddressMessage`. Anyone can send it.
     function setAtlasAddress(uint256 tokenId, address atlasAddress, bytes calldata signature) external {
+        _setAtlasAddress(tokenId, atlasAddress, signature);
+    }
+
+    function _setAtlasAddress(uint256 tokenId, address atlasAddress, bytes memory signature) internal {
         if (atlasAddress == address(0)) revert ZeroAddress();
         bytes32 digest = MessageHashUtils.toEthSignedMessageHash(atlasAddressMessage(tokenId, atlasAddress));
         (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, signature);
@@ -180,9 +261,37 @@ contract SpinAtlasFactory is AdminWithdrawable {
         emit RelayFeeSet(relayFeeBps_, relayFeeFlat_, minTransfer_);
     }
 
-    function setGasFee(uint64 gasFee_) external {
+    function setGasCaps(uint64 maxGasPrice_, uint64 maxGasRefund_, uint32 gasOverhead_) external {
         if (msg.sender != admin) revert NotAdmin();
-        gasFee = gasFee_;
-        emit GasFeeSet(gasFee_);
+        maxGasPrice = maxGasPrice_;
+        maxGasRefund = maxGasRefund_;
+        gasOverhead = gasOverhead_;
+        emit GasCapsSet(maxGasPrice_, maxGasRefund_, gasOverhead_);
+    }
+
+    // ── Internal ────────────────────────────────────────────────────────
+
+    /// The end of an operator's call: a ping, and the account pays back its gas.
+    function _operatorDone(SpinAtlasAccount account, uint256 gasAtStart) internal {
+        lastPingAt = uint64(block.timestamp);
+        account.payOperator(payable(msg.sender), gasRefund(gasAtStart - gasleft(), _parentFeeOnce()));
+    }
+
+    /// This transaction's parent-chain fee the first time it is asked for in the transaction, then zero:
+    /// the fee is paid once whatever the number of calls. The call's gas is capped: where the precompile
+    /// is not native, its address holds an invalid opcode, which uses all the gas it is given.
+    function _parentFeeOnce() internal returns (uint256 fee) {
+        bytes32 slot = PARENT_FEE_PAID;
+        uint256 paid;
+        assembly ("memory-safe") {
+            paid := tload(slot)
+        }
+        if (paid != 0) return 0;
+        assembly ("memory-safe") {
+            tstore(slot, 1)
+        }
+        (bool ok, bytes memory data) =
+            ARB_GAS_INFO.staticcall{gas: 30_000}(abi.encodeWithSignature("getCurrentTxL1GasFees()"));
+        return ok && data.length == 32 ? abi.decode(data, (uint256)) : 0;
     }
 }

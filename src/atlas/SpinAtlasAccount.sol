@@ -109,7 +109,6 @@ interface ISpinAtlasFactory {
     function relayFeeBps() external view returns (uint16);
     function relayFeeFlat() external view returns (uint64);
     function minTransfer() external view returns (uint64);
-    function gasFee() external view returns (uint64);
 }
 
 /**
@@ -129,9 +128,9 @@ interface ISpinAtlasFactory {
  * with USDT0 counted as one dollar; the caller's own minimum applies besides. A price older than
  * the factory's `priceMaxAge` stops the swap.
  *
- * Operators (set on the factory) call it, and a deposit pays the calling operator the factory's
- * `gasFee` in ETH. Once the factory has had no ping for `IDLE_PERIOD`, anyone can send the
- * account's USDT0 and ETH home (`sendHomeWhenIdle`).
+ * Operators call it through the factory, which measures the gas of each call: this account pays
+ * it back to the operator (`payOperator`), within the factory's caps. Once the factory has had no
+ * ping for `IDLE_PERIOD`, anyone can send the account's USDT0 and ETH home (`sendHomeWhenIdle`).
  *
  * The factory's admin can withdraw tokens other than ETH, WETH and USDT0 sent to this contract,
  * to the factory's treasury only.
@@ -167,10 +166,10 @@ contract SpinAtlasAccount is Withdrawable {
 
     event Deposited(address indexed atlasAddress, uint256 ethIn, uint256 usdt0Sent, uint256 lzFee);
     event SentHome(uint256 usdt0In, uint256 inputAmount, uint256 outputAmount);
-    event GasFeePaid(address indexed operator, uint256 amount);
+    event GasRefunded(address indexed operator, uint256 amount);
 
     error AlreadyInitialized();
-    error NotOperator();
+    error NotFactory();
     error NotAdmin();
     error NoTreasury();
     error NoAtlasAddress();
@@ -186,8 +185,9 @@ contract SpinAtlasAccount is Withdrawable {
     error Stays();
     error EthSendFailed();
 
-    modifier onlyOperator() {
-        if (!factory.isOperator(msg.sender)) revert NotOperator();
+    /// The factory, for an operator: it checks the operator, and measures the gas the account pays back.
+    modifier onlyFactory() {
+        if (msg.sender != address(factory)) revert NotFactory();
         _;
     }
 
@@ -273,15 +273,14 @@ contract SpinAtlasAccount is Withdrawable {
     /// @notice Swaps `ethIn` of this account's ETH (at least the factory's `minTransfer`) to USDT0 and
     /// sends all of it to the Spinner's ATLAS address. The swap gives at least `minUsdt0`, and at least
     /// `minUsdt0For(ethIn)`. The LayerZero fee, at most `maxLzFee`, comes from this account's other
-    /// ETH, and the factory's `gasFee` goes to the calling operator.
+    /// ETH. Called by the factory (`SpinAtlasFactory.deposit`), for an operator.
     function deposit(uint256 ethIn, uint256 minUsdt0, uint256 maxLzFee)
         external
-        onlyOperator
+        onlyFactory
         returns (uint256 sent, uint256 lzFee)
     {
         if (ethIn < factory.minTransfer()) revert UnderMinimum();
         _unwrap();
-        _payGasFee();
         uint256 floor = minUsdt0For(ethIn);
         sent = router.exactInputSingle{value: ethIn}(
             ISwapRouter02.ExactInputSingleParams({
@@ -311,7 +310,7 @@ contract SpinAtlasAccount is Withdrawable {
     /// `inputAmount`, and at least `inputAmount` less the largest relay fee (the factory's
     /// `relayFeeBps` of it, plus its `relayFeeFlat`). `fillDeadline` is at least `MIN_FILL_PERIOD` from
     /// now. The other arguments are Across's (`depositV3`). An unfilled transfer is refunded to this
-    /// account.
+    /// account. Called by the factory (`SpinAtlasFactory.sendHome`), for an operator.
     function sendHome(
         uint256 usdt0In,
         uint256 minEth,
@@ -321,7 +320,7 @@ contract SpinAtlasAccount is Withdrawable {
         uint32 quoteTimestamp,
         uint32 fillDeadline,
         uint32 exclusivityParameter
-    ) external onlyOperator {
+    ) external onlyFactory {
         _unwrap();
         _swapHome(usdt0In, minEth);
         if (fillDeadline < block.timestamp + MIN_FILL_PERIOD) revert FillTooSoon();
@@ -359,6 +358,15 @@ contract SpinAtlasAccount is Withdrawable {
             uint32(block.timestamp) + IDLE_FILL_PERIOD,
             0
         );
+    }
+
+    /// @notice Pays `operator` back the gas of a call the factory measured: `amount`, or all this
+    /// account's ETH when it holds less. Called by the factory only.
+    function payOperator(address payable operator, uint256 amount) external onlyFactory returns (uint256 paid) {
+        paid = amount < address(this).balance ? amount : address(this).balance;
+        if (paid == 0) return 0;
+        _sendEth(operator, paid);
+        emit GasRefunded(operator, paid);
     }
 
     /// @notice The idle path's swap, as a call of this account to itself, so that a swap that fails
@@ -437,13 +445,6 @@ contract SpinAtlasAccount is Withdrawable {
             ""
         );
         emit SentHome(usdt0In, inputAmount, outputAmount);
-    }
-
-    function _payGasFee() internal {
-        uint256 fee = factory.gasFee();
-        if (fee == 0) return;
-        _sendEth(payable(msg.sender), fee);
-        emit GasFeePaid(msg.sender, fee);
     }
 
     function _sendEth(address payable to, uint256 amount) internal {
