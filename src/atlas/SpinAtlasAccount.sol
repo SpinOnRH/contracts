@@ -24,6 +24,15 @@ interface IWETH9 {
     function balanceOf(address) external view returns (uint256);
 }
 
+/// A Chainlink price feed.
+interface IPriceFeed {
+    function decimals() external view returns (uint8);
+    function latestRoundData()
+        external
+        view
+        returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
+}
+
 /// LayerZero's OFT interface, as USDT0 implements it.
 interface IOFT {
     struct SendParam {
@@ -95,7 +104,8 @@ interface ISpinAtlasFactory {
     function atlasChainId() external view returns (uint32);
     function atlasOptions() external view returns (bytes memory);
     function poolFee() external view returns (uint24);
-    function homeFeeBps() external view returns (uint16);
+    function maxSlippageBps() external view returns (uint16);
+    function priceMaxAge() external view returns (uint32);
     function relayFeeBps() external view returns (uint16);
     function relayFeeFlat() external view returns (uint64);
     function minTransfer() external view returns (uint64);
@@ -110,11 +120,16 @@ interface ISpinAtlasFactory {
  * - To ATLAS (`deposit`): ETH is swapped to USDT0 on Uniswap and sent with USDT0's own LayerZero
  *   transfer to ATLAS's deposit composer, whose message names the Spinner's ATLAS address (set
  *   once on the factory). The LayerZero fee is paid in ETH from this account.
- * - Home (`sendHome`): USDT0 is swapped to ETH, the factory's `homeFeeBps` of the ETH goes to the
- *   factory's treasury, and the rest goes through Across to the Spinner's token-bound account on
- *   its home chain, whose address follows from the ERC-6551 registry.
+ * - Home (`sendHome`): USDT0 is swapped to ETH, which goes through Across to the Spinner's
+ *   token-bound account on its home chain, whose address follows from the ERC-6551 registry.
  *
- * Operators (set on the factory) call it, and each operator call pays the operator the factory's
+ * Across pays a contract in WETH: WETH this account holds is unwrapped before each of these.
+ *
+ * Every swap gives at least the Chainlink ETH / USD price less the factory's `maxSlippageBps`,
+ * with USDT0 counted as one dollar; the caller's own minimum applies besides. A price older than
+ * the factory's `priceMaxAge` stops the swap.
+ *
+ * Operators (set on the factory) call it, and a deposit pays the calling operator the factory's
  * `gasFee` in ETH. Once the factory has had no ping for `IDLE_PERIOD`, anyone can send the
  * account's USDT0 and ETH home (`sendHomeWhenIdle`).
  *
@@ -128,6 +143,8 @@ contract SpinAtlasAccount is Withdrawable {
     uint256 public constant IDLE_PERIOD = 7 days;
     /// How long Across has to fill a transfer sent with `sendHomeWhenIdle`.
     uint32 public constant IDLE_FILL_PERIOD = 2 hours;
+    /// The least time Across has to fill a transfer an operator sends.
+    uint32 public constant MIN_FILL_PERIOD = 10 minutes;
 
     address public immutable weth;
     IERC20 public immutable usdt0;
@@ -135,6 +152,8 @@ contract SpinAtlasAccount is Withdrawable {
     IOFT public immutable oft;
     ISwapRouter02 public immutable router;
     IAtlasSpokePool public immutable spokePool;
+    /// Chainlink's ETH / USD feed on this chain.
+    IPriceFeed public immutable ethUsd;
     /// The Spinner's home chain, WETH there, and how its token-bound account's address is found.
     uint256 public immutable homeChainId;
     address public immutable homeWeth;
@@ -147,7 +166,7 @@ contract SpinAtlasAccount is Withdrawable {
     uint256 public tokenId;
 
     event Deposited(address indexed atlasAddress, uint256 ethIn, uint256 usdt0Sent, uint256 lzFee);
-    event SentHome(uint256 usdt0In, uint256 homeFee, uint256 inputAmount, uint256 outputAmount);
+    event SentHome(uint256 usdt0In, uint256 inputAmount, uint256 outputAmount);
     event GasFeePaid(address indexed operator, uint256 amount);
 
     error AlreadyInitialized();
@@ -155,7 +174,11 @@ contract SpinAtlasAccount is Withdrawable {
     error NotAdmin();
     error NoTreasury();
     error NoAtlasAddress();
+    error StalePrice();
     error LzFeeOverBalance();
+    error LzFeeTooHigh();
+    error FillTooSoon();
+    error NotSelf();
     error RelayFeeTooHigh();
     error OutputOverInput();
     error UnderMinimum();
@@ -174,6 +197,7 @@ contract SpinAtlasAccount is Withdrawable {
         IOFT oft_,
         ISwapRouter02 router_,
         IAtlasSpokePool spokePool_,
+        IPriceFeed ethUsd_,
         uint256 homeChainId_,
         address homeWeth_,
         IERC6551RegistryAtlas registry_,
@@ -187,6 +211,7 @@ contract SpinAtlasAccount is Withdrawable {
         oft = oft_;
         router = router_;
         spokePool = spokePool_;
+        ethUsd = ethUsd_;
         homeChainId = homeChainId_;
         homeWeth = homeWeth_;
         registry = registry_;
@@ -230,12 +255,34 @@ contract SpinAtlasAccount is Withdrawable {
         });
     }
 
+    /// @notice The least USDT0 a swap of `ethIn` ETH must give: Chainlink's price less `maxSlippageBps`.
+    function minUsdt0For(uint256 ethIn) public view returns (uint256) {
+        (uint256 price, uint256 unit) = _ethPrice();
+        // ETH has 18 decimals and USDT0 has 6.
+        return (ethIn * price * (10_000 - factory.maxSlippageBps())) / (unit * 1e12 * 10_000);
+    }
+
+    /// @notice The least ETH a swap of `usdt0In` USDT0 must give: Chainlink's price less `maxSlippageBps`.
+    function minEthFor(uint256 usdt0In) public view returns (uint256) {
+        (uint256 price, uint256 unit) = _ethPrice();
+        return (usdt0In * unit * 1e12 * (10_000 - factory.maxSlippageBps())) / (price * 10_000);
+    }
+
     // ── Operator ────────────────────────────────────────────────────────
 
-    /// @notice Swaps `ethIn` of this account's ETH to at least `minUsdt0` USDT0 and sends all of it to
-    /// the Spinner's ATLAS address. The LayerZero fee comes from this account's other ETH.
-    function deposit(uint256 ethIn, uint256 minUsdt0) external onlyOperator returns (uint256 sent, uint256 lzFee) {
+    /// @notice Swaps `ethIn` of this account's ETH (at least the factory's `minTransfer`) to USDT0 and
+    /// sends all of it to the Spinner's ATLAS address. The swap gives at least `minUsdt0`, and at least
+    /// `minUsdt0For(ethIn)`. The LayerZero fee, at most `maxLzFee`, comes from this account's other
+    /// ETH, and the factory's `gasFee` goes to the calling operator.
+    function deposit(uint256 ethIn, uint256 minUsdt0, uint256 maxLzFee)
+        external
+        onlyOperator
+        returns (uint256 sent, uint256 lzFee)
+    {
+        if (ethIn < factory.minTransfer()) revert UnderMinimum();
+        _unwrap();
         _payGasFee();
+        uint256 floor = minUsdt0For(ethIn);
         sent = router.exactInputSingle{value: ethIn}(
             ISwapRouter02.ExactInputSingleParams({
                 tokenIn: weth,
@@ -243,13 +290,14 @@ contract SpinAtlasAccount is Withdrawable {
                 fee: factory.poolFee(),
                 recipient: address(this),
                 amountIn: ethIn,
-                amountOutMinimum: minUsdt0,
+                amountOutMinimum: minUsdt0 > floor ? minUsdt0 : floor,
                 sqrtPriceLimitX96: 0
             })
         );
         IOFT.SendParam memory p = atlasSendParam(sent);
         IOFT.MessagingFee memory fee = oft.quoteSend(p, false);
         lzFee = fee.nativeFee;
+        if (lzFee > maxLzFee) revert LzFeeTooHigh();
         if (lzFee > address(this).balance) revert LzFeeOverBalance();
         usdt0.forceApprove(address(oft), sent);
         oft.send{value: lzFee}(p, fee, address(this));
@@ -257,12 +305,13 @@ contract SpinAtlasAccount is Withdrawable {
         emit Deposited(factory.atlasAddressOf(tokenId), ethIn, sent, lzFee);
     }
 
-    /// @notice Swaps `usdt0In` of this account's USDT0 (none: no swap) to at least `minEth` ETH, then
-    /// sends `inputAmount` of this account's ETH home: the factory's `homeFeeBps` of it to the treasury
-    /// and the rest through Across to the Spinner's token-bound account. `outputAmount` is what
-    /// arrives: at most what Across takes, and at least that less the largest relay fee (the
-    /// factory's `relayFeeBps` of it, plus its `relayFeeFlat`). The other arguments are Across's
-    /// (`depositV3`). An unfilled transfer is refunded to this account.
+    /// @notice Swaps `usdt0In` of this account's USDT0 (none: no swap) to ETH, at least `minEth` and at
+    /// least `minEthFor(usdt0In)`, then sends `inputAmount` of this account's ETH through Across to the
+    /// Spinner's token-bound account on its home chain. `outputAmount` is what arrives: at most
+    /// `inputAmount`, and at least `inputAmount` less the largest relay fee (the factory's
+    /// `relayFeeBps` of it, plus its `relayFeeFlat`). `fillDeadline` is at least `MIN_FILL_PERIOD` from
+    /// now. The other arguments are Across's (`depositV3`). An unfilled transfer is refunded to this
+    /// account.
     function sendHome(
         uint256 usdt0In,
         uint256 minEth,
@@ -273,51 +322,74 @@ contract SpinAtlasAccount is Withdrawable {
         uint32 fillDeadline,
         uint32 exclusivityParameter
     ) external onlyOperator {
-        _payGasFee();
+        _unwrap();
         _swapHome(usdt0In, minEth);
+        if (fillDeadline < block.timestamp + MIN_FILL_PERIOD) revert FillTooSoon();
+        if (outputAmount > inputAmount) revert OutputOverInput();
+        if (outputAmount < inputAmount - _maxRelayFee(inputAmount)) revert RelayFeeTooHigh();
         _sendHome(
-            usdt0In,
-            inputAmount,
-            outputAmount,
-            exclusiveRelayer,
-            quoteTimestamp,
-            fillDeadline,
-            exclusivityParameter,
-            false
+            usdt0In, inputAmount, outputAmount, exclusiveRelayer, quoteTimestamp, fillDeadline, exclusivityParameter
         );
     }
 
     // ── Anyone while the factory is idle ────────────────────────────────
 
-    /// @notice While the factory is idle, anyone swaps this account's USDT0 to at least `minEth` ETH
-    /// and sends all its ETH home, as `sendHome` does. The terms are fixed: the amount less the
-    /// largest relay fee arrives, any relayer can fill it, within `IDLE_FILL_PERIOD`.
-    function sendHomeWhenIdle(uint256 minEth) external {
+    /// @notice While the factory is idle, anyone swaps this account's USDT0 to ETH (at least
+    /// `minEthFor` of it) and sends all its ETH home, as `sendHome` does. A swap that cannot be made
+    /// (no price, a market under the price's floor, an amount too small to swap) leaves the USDT0 here
+    /// for a later call, and the ETH still goes. The terms are fixed: the amount less the largest relay
+    /// fee arrives, any relayer can fill it, within `IDLE_FILL_PERIOD`.
+    function sendHomeWhenIdle() external {
         if (!idle()) revert NotIdle();
+        _unwrap();
         uint256 usdt0In = usdt0.balanceOf(address(this));
-        _swapHome(usdt0In, minEth);
+        if (usdt0In > 0) {
+            try this.swapHomeSelf(usdt0In) {}
+            catch {
+                usdt0In = 0;
+            }
+        }
         uint256 amount = address(this).balance;
-        uint256 toAcross = amount - (amount * factory.homeFeeBps()) / 10_000;
         _sendHome(
             usdt0In,
             amount,
-            toAcross - _maxRelayFee(toAcross),
+            amount - _maxRelayFee(amount),
             address(0),
             uint32(block.timestamp),
             uint32(block.timestamp) + IDLE_FILL_PERIOD,
-            0,
-            true
+            0
         );
+    }
+
+    /// @notice The idle path's swap, as a call of this account to itself, so that a swap that fails
+    /// does not stop the ETH from going home.
+    function swapHomeSelf(uint256 usdt0In) external {
+        if (msg.sender != address(this)) revert NotSelf();
+        _swapHome(usdt0In, 0);
     }
 
     // ── Internal ────────────────────────────────────────────────────────
 
-    /// Unwraps any WETH this account holds (an unfilled Across transfer can be refunded as WETH), then
-    /// swaps `usdt0In` of its USDT0 (none: no swap) to at least `minEth` ETH.
-    function _swapHome(uint256 usdt0In, uint256 minEth) internal {
+    /// Chainlink's ETH / USD price and the feed's unit (10 to its decimals); reverts for no price, or one
+    /// older than the factory's `priceMaxAge`.
+    function _ethPrice() internal view returns (uint256 price, uint256 unit) {
+        (, int256 answer,, uint256 updatedAt,) = ethUsd.latestRoundData();
+        if (answer <= 0 || block.timestamp > updatedAt + factory.priceMaxAge()) revert StalePrice();
+        price = uint256(answer);
+        unit = 10 ** ethUsd.decimals();
+    }
+
+    /// Unwraps the WETH this account holds: Across pays a contract in WETH, a transfer in and a refund.
+    function _unwrap() internal {
         uint256 wrapped = IWETH9(weth).balanceOf(address(this));
         if (wrapped > 0) IWETH9(weth).withdraw(wrapped);
+    }
+
+    /// Swaps `usdt0In` of this account's USDT0 (none: no swap) to ETH: at least `minEth`, and at least
+    /// the price's floor.
+    function _swapHome(uint256 usdt0In, uint256 minEth) internal {
         if (usdt0In == 0) return;
+        uint256 floor = minEthFor(usdt0In);
         usdt0.forceApprove(address(router), usdt0In);
         uint256 out = router.exactInputSingle(
             ISwapRouter02.ExactInputSingleParams({
@@ -326,7 +398,7 @@ contract SpinAtlasAccount is Withdrawable {
                 fee: factory.poolFee(),
                 recipient: address(this),
                 amountIn: usdt0In,
-                amountOutMinimum: minEth,
+                amountOutMinimum: minEth > floor ? minEth : floor,
                 sqrtPriceLimitX96: 0
             })
         );
@@ -348,26 +420,14 @@ contract SpinAtlasAccount is Withdrawable {
         address exclusiveRelayer,
         uint32 quoteTimestamp,
         uint32 fillDeadline,
-        uint32 exclusivityParameter,
-        bool checked
+        uint32 exclusivityParameter
     ) internal {
-        uint256 homeFee = (inputAmount * factory.homeFeeBps()) / 10_000;
-        uint256 toAcross = inputAmount - homeFee;
-        if (!checked) {
-            if (outputAmount > toAcross) revert OutputOverInput();
-            if (outputAmount < toAcross - _maxRelayFee(toAcross)) revert RelayFeeTooHigh();
-        }
-        if (homeFee > 0) {
-            address payable treasury = factory.treasury();
-            if (treasury == address(0)) revert NoTreasury();
-            _sendEth(treasury, homeFee);
-        }
-        spokePool.depositV3{value: toAcross}(
+        spokePool.depositV3{value: inputAmount}(
             address(this),
             homeAccount(),
             weth,
             homeWeth,
-            toAcross,
+            inputAmount,
             outputAmount,
             homeChainId,
             exclusiveRelayer,
@@ -376,7 +436,7 @@ contract SpinAtlasAccount is Withdrawable {
             exclusivityParameter,
             ""
         );
-        emit SentHome(usdt0In, homeFee, toAcross, outputAmount);
+        emit SentHome(usdt0In, inputAmount, outputAmount);
     }
 
     function _payGasFee() internal {

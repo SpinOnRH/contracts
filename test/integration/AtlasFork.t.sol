@@ -8,25 +8,53 @@ import {
     ISwapRouter02,
     IOFT,
     IAtlasSpokePool,
-    IERC6551RegistryAtlas
+    IERC6551RegistryAtlas,
+    IPriceFeed
 } from "../../src/atlas/SpinAtlasAccount.sol";
 import {SpinAtlasFactory} from "../../src/atlas/SpinAtlasFactory.sol";
 import {AtlasAdapter} from "../../src/bots/adapters/AtlasAdapter.sol";
+import {SpinBotGuard} from "../../src/bots/SpinBotGuard.sol";
+
+interface IWrapped {
+    function deposit() external payable;
+    function transfer(address to, uint256 amount) external returns (bool);
+    function balanceOf(address) external view returns (uint256);
+}
+
+interface IOwnedAccount {
+    function owner() external view returns (address);
+}
+
+/// The registrar's signature of a Spinner's ATLAS address, as the signer service gives it.
+abstract contract AtlasRegistration is Test {
+    function _sign(SpinAtlasFactory factory, uint256 key, uint256 tokenId, address atlas)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 digest = keccak256(
+            abi.encodePacked("\x19Ethereum Signed Message:\n32", factory.atlasAddressMessage(tokenId, atlas))
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
+    }
+}
 
 /**
- * The ATLAS accounts on an Arbitrum fork, against the real Uniswap router, USDT0's OFT and Across's
- * SpokePool. The way in sends exactly the transfer LayerZero's Value Transfer API built for the
- * builder wallet's deposit of 30 November (its options and compose message, decoded), to the
- * recipient the factory holds. Skipped without an RPC:
+ * The ATLAS accounts on an Arbitrum fork, against the real Uniswap router, USDT0's OFT, Across's
+ * SpokePool and Chainlink's ETH / USD feed. The way in sends exactly the transfer LayerZero's Value
+ * Transfer API built for the builder wallet's deposit of 30 November (its options and compose
+ * message, decoded), to the recipient the factory holds. Skipped without an RPC:
  *
  *   ARBITRUM_RPC_URL=https://arb1.arbitrum.io/rpc forge test --match-contract AtlasArbitrumFork -vv
  */
-contract AtlasArbitrumForkTest is Test {
+contract AtlasArbitrumForkTest is AtlasRegistration {
     address constant WETH = 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1;
     IERC20 constant USDT0 = IERC20(0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9);
     IOFT constant OFT = IOFT(0x14E4A1B13bf7F943c8ff7C51fb60FA964A298D92);
     ISwapRouter02 constant ROUTER = ISwapRouter02(0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45);
     IAtlasSpokePool constant SPOKE = IAtlasSpokePool(0xe35e9842fceaCA96570B734083f4a58e8F7C5f2A);
+    IPriceFeed constant ETH_USD = IPriceFeed(0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612);
     uint256 constant HOME_CHAIN = 4663;
     address constant HOME_WETH = 0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73;
     IERC6551RegistryAtlas constant REGISTRY = IERC6551RegistryAtlas(0x000000006551c19487814612e58FE06813775758);
@@ -41,14 +69,14 @@ contract AtlasArbitrumForkTest is Test {
     uint32 constant ATLAS_CHAIN = 33003;
     bytes constant OPTIONS =
         hex"00030100110100000000000000000000000000030d4001001303000000000000000000000000000003920060";
-    address constant BUILDER = 0x32B92333399Fb7289D3A7d93685a60CC182B2baa;
 
     SpinAtlasFactory factory;
     SpinAtlasAccount account;
-    address operator = makeAddr("operator");
+    address operator = makeAddr("spin operator for the atlas fork test");
     address payable treasury = payable(makeAddr("spin treasury for the atlas fork test"));
-    uint256 atlasKey = 0xA71A5;
-    address atlasAddress = vm.addr(0xA71A5);
+    uint256 registrarKey = 0x5E61A7A7;
+    uint256 atlasKey = 0xA71A5A71A5;
+    address atlasAddress = vm.addr(0xA71A5A71A5);
     bool on;
 
     function setUp() public {
@@ -57,27 +85,74 @@ contract AtlasArbitrumForkTest is Test {
         vm.createSelectFork(rpc);
         on = true;
         SpinAtlasAccount implementation = new SpinAtlasAccount(
-            WETH, USDT0, OFT, ROUTER, SPOKE, HOME_CHAIN, HOME_WETH, REGISTRY, ACCOUNT_V3, SPINNERS
+            WETH, USDT0, OFT, ROUTER, SPOKE, ETH_USD, HOME_CHAIN, HOME_WETH, REGISTRY, ACCOUNT_V3, SPINNERS
         );
-        factory = new SpinAtlasFactory(address(implementation), ATLAS_EID, COMPOSER, ATLAS_CHAIN, OPTIONS, 500, 50);
+        factory = new SpinAtlasFactory(address(implementation), ATLAS_EID, COMPOSER, ATLAS_CHAIN, OPTIONS, 500);
         factory.setOperator(operator, true);
-        // An address with no code on the fork: its balance is what it was sent.
-        assertEq(treasury.code.length, 0);
         factory.setTreasury(treasury);
+        factory.setRegistrar(vm.addr(registrarKey));
         account = SpinAtlasAccount(payable(factory.create(12)));
+    }
+
+    function _register() internal {
+        // Anyone sends it: the registrar's signature is what counts.
+        bytes memory sig = _sign(factory, registrarKey, 12, atlasAddress);
+        vm.prank(makeAddr("anyone"));
+        factory.setAtlasAddress(12, atlasAddress, sig);
+    }
+
+    /// Chainlink's answer, moved by `bps` (10_000: as it is), `age` seconds old.
+    function _mockPrice(uint256 bps, uint256 age) internal {
+        vm.clearMockedCalls();
+        (, int256 answer,,,) = ETH_USD.latestRoundData();
+        vm.mockCall(
+            address(ETH_USD),
+            abi.encodeCall(IPriceFeed.latestRoundData, ()),
+            abi.encode(
+                uint80(1), (answer * int256(bps)) / 10_000, block.timestamp - age, block.timestamp - age, uint80(1)
+            )
+        );
+    }
+
+    function test_anAtlasAddressIsSetOnce_byTheRegistrarsSignatureOnly() public {
+        if (!on) return;
+        // Not the address's own key (anyone could register their own address), not an operator's, not for another id.
+        bytes memory own = _sign(factory, atlasKey, 12, atlasAddress);
+        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
+        factory.setAtlasAddress(12, atlasAddress, own);
+        bytes memory otherId = _sign(factory, registrarKey, 13, atlasAddress);
+        vm.prank(operator);
+        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
+        factory.setAtlasAddress(12, atlasAddress, otherId);
+        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
+        factory.setAtlasAddress(12, atlasAddress, hex"1234");
+        vm.expectRevert(SpinAtlasFactory.ZeroAddress.selector);
+        factory.setAtlasAddress(12, address(0), own);
+        _register();
+        assertEq(factory.atlasAddressOf(12), atlasAddress);
+        // Once: not changed again, even by the registrar.
+        address second = vm.addr(0xB0B5EC0);
+        bytes memory again = _sign(factory, registrarKey, 12, second);
+        vm.expectRevert(SpinAtlasFactory.AtlasAddressIsSet.selector);
+        factory.setAtlasAddress(12, second, again);
+        // With no registrar, nothing is set: a zero signer is not the registrar.
+        factory.setRegistrar(address(0));
+        bytes memory sig13 = _sign(factory, registrarKey, 13, second);
+        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
+        factory.setAtlasAddress(13, second, sig13);
     }
 
     function test_theTransferIsTheApisOwn_toTheAddressTheFactoryHolds() public {
         if (!on) return;
         vm.expectRevert(SpinAtlasAccount.NoAtlasAddress.selector);
         account.atlasSendParam(1e6);
-        // The builder's own deposit, rebuilt for its recipient: the same fields, byte for byte (a test
-        // key stands in for the builder's, whose key is not here: the recipient part is its address).
-        _register(12, atlasKey);
+        // The builder's own deposit, rebuilt for this recipient: the same fields, byte for byte.
+        _register();
         IOFT.SendParam memory p = account.atlasSendParam(1e6);
         assertEq(p.dstEid, ATLAS_EID);
         assertEq(p.to, COMPOSER);
         assertEq(p.amountLD, 1e6);
+        assertEq(p.minAmountLD, 1e6);
         assertEq(p.extraOptions, OPTIONS);
         assertEq(
             p.composeMsg,
@@ -87,118 +162,201 @@ contract AtlasArbitrumForkTest is Test {
             )
         );
         assertEq(p.oftCmd, "");
-        // Set once: not changed again, even with a valid signature.
-        uint256 other = 0x5B1A7A5B0B12;
-        bytes memory sig = _sign(other, 12, vm.addr(other));
-        vm.expectRevert(SpinAtlasFactory.AtlasAddressIsSet.selector);
-        factory.setAtlasAddress(12, vm.addr(other), sig);
-        // Without the address's own signature (an operator alone, another key, another token id), not set.
-        bytes memory wrongKey = _sign(atlasKey, 13, vm.addr(other));
-        bytes memory wrongId = _sign(other, 14, vm.addr(other));
-        vm.prank(operator);
-        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
-        factory.setAtlasAddress(13, vm.addr(other), wrongKey);
-        vm.expectRevert(SpinAtlasFactory.BadSignature.selector);
-        factory.setAtlasAddress(13, vm.addr(other), wrongId);
     }
 
-    function test_deposit_swapsEthAndSendsAllTheUsdt0ToAtlas() public {
+    function test_deposit_unwrapsWhatAcrossPaid_swapsAtTheMarket_andSendsAllTheUsdt0ToAtlas() public {
         if (!on) return;
-        _register(12, atlasKey);
-        vm.deal(address(account), 0.05 ether);
+        _register();
+        factory.setGasFee(0.00002 ether);
+        // Across pays a contract in WETH.
+        deal(WETH, address(account), 0.05 ether);
         uint256 supply = USDT0.totalSupply();
+        uint256 floor = account.minUsdt0For(0.04 ether);
         vm.recordLogs();
         vm.prank(operator);
-        (uint256 sent, uint256 lzFee) = account.deposit(0.04 ether, 1);
-        // About 0.04 ETH of USDT0 left Arbitrum (burned by its OFT), none stays, and the fee came from the rest.
-        assertGt(sent, 10e6, "some USDT0 was sent");
+        uint256 operatorBefore = operator.balance;
+        (uint256 sent, uint256 lzFee) = account.deposit(0.04 ether, 1, 0.001 ether);
+        // The swap is at the market: at least Chainlink's price less 1%, and not far above it.
+        assertGe(sent, floor);
+        assertLt(sent, (floor * 103) / 100);
         assertEq(USDT0.balanceOf(address(account)), 0);
+        assertEq(IERC20(WETH).balanceOf(address(account)), 0);
         assertEq(supply - USDT0.totalSupply(), sent, "USDT0 left Arbitrum");
         assertGt(lzFee, 0);
-        assertEq(address(account).balance, 0.01 ether - lzFee);
+        assertEq(address(account).balance, 0.01 ether - lzFee - 0.00002 ether);
+        // The deposit paid the operator the factory's gas fee, once.
+        assertEq(operator.balance - operatorBefore, 0.00002 ether);
         assertEq(USDT0.allowance(address(account), address(OFT)), 0);
-        // The LayerZero packet names the composer and carries the recipient.
+        // The LayerZero packet carries the recipient.
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bool seen;
         for (uint256 i; i < logs.length; i++) {
-            bytes memory data = logs[i].data;
-            if (_contains(data, abi.encodePacked(atlasAddress))) seen = true;
+            if (_contains(logs[i].data, abi.encodePacked(atlasAddress))) seen = true;
         }
         assertTrue(seen, "the recipient is in the message");
-        // Only an operator.
+    }
+
+    function test_deposit_whatIsRefused() public {
+        if (!on) return;
+        _register();
+        vm.deal(address(account), 0.05 ether);
         vm.expectRevert(SpinAtlasAccount.NotOperator.selector);
-        account.deposit(0.001 ether, 1);
+        account.deposit(0.04 ether, 1, 0.001 ether);
+        vm.startPrank(operator);
+        // Less than the least transfer: an operator call pays a gas fee, so each must move something.
+        vm.expectRevert(SpinAtlasAccount.UnderMinimum.selector);
+        account.deposit(0.001 ether, 1, 0.001 ether);
+        // A LayerZero fee above what the operator allows.
+        vm.expectRevert(SpinAtlasAccount.LzFeeTooHigh.selector);
+        account.deposit(0.04 ether, 1, 1);
+        // The caller's own minimum, above the market.
+        vm.expectRevert();
+        account.deposit(0.04 ether, 1_000e6, 0.001 ether);
+        // A market 5% under Chainlink's price (a moved pool): the swap is refused whatever the caller asks.
+        _mockPrice(10_500, 60);
+        vm.expectRevert();
+        account.deposit(0.04 ether, 1, 0.001 ether);
+        // A price older than the factory takes.
+        _mockPrice(10_000, 4 hours);
+        vm.expectRevert(SpinAtlasAccount.StalePrice.selector);
+        account.deposit(0.04 ether, 1, 0.001 ether);
+        vm.stopPrank();
+        assertEq(address(account).balance, 0.05 ether, "nothing left the account");
     }
 
     function test_sendHome_swapsToEthAndSendsItToTheSpinnersOwnAccount() public {
         if (!on) return;
         assertEq(account.homeAccount(), SPINNER_12_ACCOUNT, "the registry's address of Spinner 12's account");
         deal(address(USDT0), address(account), 100e6);
-        vm.prank(operator);
+        uint256 floor = account.minEthFor(100e6);
+        uint32 t = uint32(block.timestamp);
         vm.recordLogs();
-        // 100 USDT0 to ETH, then 0.02 ETH home: 0.5% to the treasury, the rest through Across.
-        account.sendHome(
-            100e6, 1, 0.02 ether, 0.0198 ether, address(0), uint32(block.timestamp), uint32(block.timestamp + 3600), 0
-        );
-        assertEq(treasury.balance, 0.0001 ether);
+        factory.setGasFee(0.00002 ether);
+        uint256 operatorBefore = operator.balance;
+        vm.prank(operator);
+        account.sendHome(100e6, 1, 0.02 ether, 0.01992 ether, address(0), t, t + 3600, 0);
+        assertEq(operator.balance, operatorBefore, "the way home pays the operator nothing");
         assertEq(USDT0.balanceOf(address(account)), 0);
-        assertGt(address(account).balance, 0, "the swap's other ETH stays for the next transfer");
-        // Across's deposit: to Spinner 12's account on its home chain, native ETH in and out.
+        // The swap's ETH less what went home stays for the next transfer; nothing goes to the treasury here.
+        assertGe(address(account).balance + 0.02 ether, floor);
+        assertLt(address(account).balance + 0.02 ether, (floor * 103) / 100);
+        assertEq(treasury.balance, 0);
+        // Across's deposit names Spinner 12's account on its home chain.
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bool seen;
         for (uint256 i; i < logs.length; i++) {
             if (logs[i].emitter != address(SPOKE)) continue;
             if (_contains(logs[i].data, abi.encode(SPINNER_12_ACCOUNT))) seen = true;
-            for (uint256 t; t < logs[i].topics.length; t++) {
-                if (logs[i].topics[t] == bytes32(uint256(uint160(SPINNER_12_ACCOUNT)))) seen = true;
+            for (uint256 k; k < logs[i].topics.length; k++) {
+                if (logs[i].topics[k] == bytes32(uint256(uint160(SPINNER_12_ACCOUNT)))) seen = true;
             }
         }
         assertTrue(seen, "Across's deposit names Spinner 12's account");
-        // An output above the input, or a relay fee above the bound, is refused.
-        vm.startPrank(operator);
-        vm.expectRevert(SpinAtlasAccount.OutputOverInput.selector);
-        account.sendHome(
-            0, 0, 0.004 ether, 0.004 ether, address(0), uint32(block.timestamp), uint32(block.timestamp + 3600), 0
-        );
-        vm.expectRevert(SpinAtlasAccount.RelayFeeTooHigh.selector);
-        account.sendHome(
-            0, 0, 0.004 ether, 0.003 ether, address(0), uint32(block.timestamp), uint32(block.timestamp + 3600), 0
-        );
-        vm.stopPrank();
     }
 
-    function test_idle_anyoneSendsEverythingHome_andTheAdminCannotTakeIt() public {
+    function test_sendHome_whatIsRefused() public {
         if (!on) return;
-        deal(address(USDT0), address(account), 50e6);
-        vm.deal(address(account), 0.001 ether);
+        deal(address(USDT0), address(account), 100e6);
+        vm.deal(address(account), 0.01 ether);
+        uint32 t = uint32(block.timestamp);
+        vm.expectRevert(SpinAtlasAccount.NotOperator.selector);
+        account.sendHome(0, 0, 0.004 ether, 0.0039 ether, address(0), t, t + 3600, 0);
+        vm.startPrank(operator);
+        vm.expectRevert(SpinAtlasAccount.OutputOverInput.selector);
+        account.sendHome(0, 0, 0.004 ether, 0.0041 ether, address(0), t, t + 3600, 0);
+        vm.expectRevert(SpinAtlasAccount.RelayFeeTooHigh.selector);
+        account.sendHome(0, 0, 0.004 ether, 0.003 ether, address(0), t, t + 3600, 0);
+        vm.expectRevert(SpinAtlasAccount.UnderMinimum.selector);
+        account.sendHome(0, 0, 0.001 ether, 0.001 ether, address(0), t, t + 3600, 0);
+        // The bound on the relay fee: 0.3% and 0.00003 ETH. And Across has at least 10 minutes to fill.
+        vm.expectRevert(SpinAtlasAccount.RelayFeeTooHigh.selector);
+        account.sendHome(0, 0, 0.008 ether, 0.00794 ether, address(0), t, t + 3600, 0);
+        vm.expectRevert(SpinAtlasAccount.FillTooSoon.selector);
+        account.sendHome(0, 0, 0.008 ether, 0.00795 ether, address(0), t, t + 60, 0);
+        // A market 5% under Chainlink's price: the swap home is refused whatever the caller asks.
+        _mockPrice(9_500, 60);
+        vm.expectRevert();
+        account.sendHome(100e6, 1, 0.004 ether, 0.0039 ether, address(0), t, t + 3600, 0);
+        vm.stopPrank();
+        assertEq(USDT0.balanceOf(address(account)), 100e6);
+    }
+
+    function test_idle_anyoneSendsEverythingHome_butNotThroughAMovedPool() public {
+        if (!on) return;
+        deal(address(USDT0), address(account), 5_000e6);
+        vm.deal(address(account), 0.003 ether);
         // An unfilled Across transfer refunded as WETH goes home too.
         deal(WETH, address(account), 0.002 ether);
         vm.expectRevert(SpinAtlasAccount.NotIdle.selector);
-        account.sendHomeWhenIdle(1);
-        // The admin cannot withdraw the Spinner's ETH or USDT0.
+        account.sendHomeWhenIdle();
+        // The admin cannot withdraw the Spinner's ETH, WETH or USDT0.
         vm.expectRevert(SpinAtlasAccount.Stays.selector);
         account.withdrawEth(1);
         vm.expectRevert(SpinAtlasAccount.Stays.selector);
+        account.withdrawToken(WETH, 1);
+        vm.expectRevert(SpinAtlasAccount.Stays.selector);
         account.withdrawToken(address(USDT0), 1);
+
         vm.warp(block.timestamp + 7 days);
+        // The feed on the fork does not move with the warp: its price is now.
+        _mockPrice(10_000, 60);
+        // A caller who first moves the pool against the account (5 million USDT0 for ETH) gets no swap.
+        address attacker = makeAddr("attacker");
+        uint256 snapshot = vm.snapshotState();
+        deal(address(USDT0), attacker, 5_000_000e6);
+        vm.startPrank(attacker);
+        (bool approved,) = address(USDT0).call(abi.encodeWithSignature("approve(address,uint256)", ROUTER, 5_000_000e6));
+        assertTrue(approved);
+        ROUTER.exactInputSingle(
+            ISwapRouter02.ExactInputSingleParams(address(USDT0), WETH, 500, attacker, 5_000_000e6, 0, 0)
+        );
+        account.sendHomeWhenIdle();
+        vm.stopPrank();
+        // The swap was not made at the moved price: the USDT0 waits for a later call, and the ETH went home.
+        assertEq(USDT0.balanceOf(address(account)), 5_000e6);
+        assertEq(address(account).balance, 0);
+        vm.revertToState(snapshot);
+
+        // At the market, anyone sends it all home.
+        uint256 floor = account.minEthFor(5_000e6) + 0.005 ether;
+        vm.recordLogs();
         vm.prank(makeAddr("anyone"));
-        account.sendHomeWhenIdle(1);
+        account.sendHomeWhenIdle();
         assertEq(USDT0.balanceOf(address(account)), 0);
         assertEq(IERC20(WETH).balanceOf(address(account)), 0);
         assertEq(address(account).balance, 0);
-        assertGt(treasury.balance, 0);
+        // What Across took is all of it, and at least the price's floor.
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 input;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter == address(account) && logs[i].topics[0] == SpinAtlasAccount.SentHome.selector) {
+                (, input,) = abi.decode(logs[i].data, (uint256, uint256, uint256));
+            }
+        }
+        assertGe(input, floor);
     }
 
-    function _sign(uint256 key, uint256 tokenId, address atlas) internal view returns (bytes memory) {
-        bytes32 digest = keccak256(
-            abi.encodePacked("\x19Ethereum Signed Message:\n32", factory.atlasAddressMessage(tokenId, atlas))
-        );
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
-        return abi.encodePacked(r, s, v);
-    }
-
-    function _register(uint256 tokenId, uint256 key) internal {
-        factory.setAtlasAddress(tokenId, vm.addr(key), _sign(key, tokenId, vm.addr(key)));
+    function test_idle_dustDoesNotStopTheEthFromGoingHome() public {
+        if (!on) return;
+        // One unit of USDT0 cannot be swapped (it is worth less than the price's floor rounds to).
+        deal(address(USDT0), address(account), 1);
+        vm.deal(address(account), 0.01 ether);
+        vm.warp(block.timestamp + 7 days);
+        _mockPrice(10_000, 60);
+        vm.prank(makeAddr("anyone"));
+        account.sendHomeWhenIdle();
+        assertEq(address(account).balance, 0, "the ETH went home");
+        assertEq(USDT0.balanceOf(address(account)), 1, "the dust stays");
+        // No price at all: the same.
+        vm.deal(address(account), 0.01 ether);
+        deal(address(USDT0), address(account), 100e6);
+        _mockPrice(10_000, 2 days);
+        account.sendHomeWhenIdle();
+        assertEq(address(account).balance, 0);
+        assertEq(USDT0.balanceOf(address(account)), 100e6);
+        // The self-call is the account's alone.
+        vm.expectRevert(SpinAtlasAccount.NotSelf.selector);
+        account.swapHomeSelf(100e6);
     }
 
     function _contains(bytes memory hay, bytes memory needle) internal pure returns (bool) {
@@ -218,19 +376,22 @@ contract AtlasArbitrumForkTest is Test {
 }
 
 /**
- * The guard's ATLAS adapter on a Robinhood Chain fork: Spinner 12's token-bound account sends ETH
- * through Across's real SpokePool to its account on Arbitrum, whose address is the factory's there.
+ * The guard's ATLAS adapter on a Robinhood Chain fork, through the deployed guard with Spinner 12's
+ * token-bound account: its ETH goes into Across's real SpokePool for its account on Arbitrum, and
+ * the WETH Across pays it on the way home becomes its ETH.
  *
  *   RPC_URL=https://rpc.mainnet.chain.robinhood.com forge test --match-contract AtlasRobinhoodFork -vv
  */
 contract AtlasRobinhoodForkTest is Test {
+    SpinBotGuard constant GUARD = SpinBotGuard(payable(0xC82694a63cCf7b65d911d2Ad132159f8506d439b));
     address constant SPOKE = 0xD29C85F15DF544bA632C9E25829fd29d767d7978;
     address constant WETH = 0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73;
     address constant ARB_WETH = 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1;
-    address constant SPINNER_12_ACCOUNT = 0x0B97bE2c45d0358a1e94205AA1171CE4A748ab1B;
+    address constant ACCOUNT = 0x0B97bE2c45d0358a1e94205AA1171CE4A748ab1B;
 
     AtlasAdapter adapter;
     SpinAtlasFactory factory;
+    address operator = makeAddr("spin operator for the atlas fork test");
     bool on;
 
     function setUp() public {
@@ -241,19 +402,38 @@ contract AtlasRobinhoodForkTest is Test {
             IOFT(address(2)),
             ISwapRouter02(address(3)),
             IAtlasSpokePool(address(4)),
+            IPriceFeed(address(8)),
             4663,
             WETH,
             IERC6551RegistryAtlas(address(5)),
             address(6),
             address(7)
         );
-        factory = new SpinAtlasFactory(address(implementation), 33002, bytes32(0), 33003, "", 500, 50);
+        factory = new SpinAtlasFactory(address(implementation), 33002, bytes32(0), 33003, "", 500);
         string memory rpc = vm.envOr("RPC_URL", string(""));
         if (bytes(rpc).length > 0) {
             vm.createSelectFork(rpc);
             on = true;
         }
         adapter = new AtlasAdapter(SPOKE, WETH, 42161, ARB_WETH, address(factory), address(implementation));
+        if (!on) return;
+        address admin = GUARD.admin();
+        vm.startPrank(admin);
+        GUARD.addVenue(address(adapter));
+        GUARD.setOperator(operator, true);
+        vm.stopPrank();
+        vm.prank(IOwnedAccount(ACCOUNT).owner());
+        GUARD.configure(ACCOUNT, SpinBotGuard.Limits(0.05 ether, 1 ether, uint64(block.timestamp + 1 days)));
+        vm.deal(ACCOUNT, 1 ether);
+    }
+
+    function _out(uint256 amount, uint256 output) internal view returns (bytes memory) {
+        uint32 t = uint32(block.timestamp);
+        return abi.encode(AtlasAdapter.Params(false, amount, output, address(0), t, t + 3600, 0));
+    }
+
+    function _home() internal pure returns (bytes memory) {
+        return abi.encode(AtlasAdapter.Params(true, 0, 0, address(0), 0, 0, 0));
     }
 
     function test_theAccountAddressIsTheFactorys() public view {
@@ -262,69 +442,101 @@ contract AtlasRobinhoodForkTest is Test {
         }
     }
 
-    function test_plan_sendsTheSpinnersEthToItsOwnAccountOnArbitrum() public {
+    function test_out_throughTheGuard_theEthGoesToTheSpinnersAccountOnArbitrum() public {
         if (!on) return;
-        uint32 now_ = uint32(block.timestamp);
-        bytes memory params =
-            abi.encode(AtlasAdapter.Params(0.01 ether, 0.0099 ether, address(0), now_, now_ + 3600, 0));
-        (AtlasAdapter.Call[] memory calls, AtlasAdapter.Route memory route) = adapter.plan(SPINNER_12_ACCOUNT, params);
-        assertEq(calls.length, 1);
-        assertEq(calls[0].target, SPOKE);
-        assertEq(calls[0].value, 0.01 ether);
-        assertEq(route.token, address(0), "no token: the guard counts the ETH");
-        // Run the call as the account would: native ETH into Across, to the account on Arbitrum.
-        vm.deal(SPINNER_12_ACCOUNT, 1 ether);
-        uint256 before = SPINNER_12_ACCOUNT.balance;
+        uint256 treasuryBefore = GUARD.treasury().balance;
         vm.recordLogs();
-        vm.prank(SPINNER_12_ACCOUNT);
-        (bool ok,) = calls[0].target.call{value: calls[0].value}(calls[0].data);
-        assertTrue(ok, "Across took the deposit");
-        assertEq(before - SPINNER_12_ACCOUNT.balance, 0.01 ether);
+        vm.prank(operator);
+        int256 delta = GUARD.trade(ACCOUNT, adapter, _out(0.01 ether, 0.00995 ether));
+        assertEq(delta, -0.01 ether, "the ETH left the account");
+        // The guard took its fee on the ETH that left, as on a buy.
+        assertEq(GUARD.treasury().balance - treasuryBefore, (0.01 ether * uint256(GUARD.feeBps())) / 10_000);
+        // Across's deposit names the Spinner's account on Arbitrum.
         Vm.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 want = bytes32(uint256(uint160(factory.accountOf(12))));
         bool named;
-        address recipient = factory.accountOf(12);
         for (uint256 i; i < logs.length; i++) {
-            for (uint256 t; t < logs[i].topics.length; t++) {
-                if (logs[i].topics[t] == bytes32(uint256(uint160(recipient)))) named = true;
+            if (logs[i].emitter != SPOKE) continue;
+            for (uint256 k; k < logs[i].topics.length; k++) {
+                if (logs[i].topics[k] == want) named = true;
             }
-            if (!named && logs[i].emitter == SPOKE) {
-                bytes memory d = logs[i].data;
-                bytes32 want = bytes32(uint256(uint160(recipient)));
-                for (uint256 j; j + 32 <= d.length; j += 32) {
-                    bytes32 w;
-                    assembly {
-                        w := mload(add(add(d, 32), j))
-                    }
-                    if (w == want) named = true;
+            bytes memory d = logs[i].data;
+            for (uint256 j; j + 32 <= d.length; j += 32) {
+                bytes32 w;
+                assembly {
+                    w := mload(add(add(d, 32), j))
                 }
+                if (w == want) named = true;
             }
         }
         assertTrue(named, "the deposit names Spinner 12's account on Arbitrum");
     }
 
-    function test_plan_refusesAnAmountUnderTheMinimum_orAHighRelayFee() public {
+    function test_out_theOwnersLimitsCount_andTheBoundsHold() public {
         if (!on) return;
-        uint32 now_ = uint32(block.timestamp);
+        vm.startPrank(operator);
+        // Above the owner's limit for one trade.
+        vm.expectRevert(SpinBotGuard.OverTradeLimit.selector);
+        GUARD.trade(ACCOUNT, adapter, _out(0.06 ether, 0.0598 ether));
         vm.expectRevert(AtlasAdapter.UnderMinimum.selector);
-        adapter.plan(
-            SPINNER_12_ACCOUNT, abi.encode(AtlasAdapter.Params(0.001 ether, 0.001 ether, address(0), now_, now_, 0))
-        );
+        GUARD.trade(ACCOUNT, adapter, _out(0.001 ether, 0.001 ether));
         vm.expectRevert(AtlasAdapter.RelayFeeTooHigh.selector);
-        adapter.plan(
-            SPINNER_12_ACCOUNT, abi.encode(AtlasAdapter.Params(0.01 ether, 0.009 ether, address(0), now_, now_, 0))
-        );
+        GUARD.trade(ACCOUNT, adapter, _out(0.01 ether, 0.009 ether));
         vm.expectRevert(AtlasAdapter.OutputOverInput.selector);
-        adapter.plan(
-            SPINNER_12_ACCOUNT, abi.encode(AtlasAdapter.Params(0.01 ether, 0.011 ether, address(0), now_, now_, 0))
-        );
+        GUARD.trade(ACCOUNT, adapter, _out(0.01 ether, 0.011 ether));
+        // The bound on the relay fee: 0.3% and 0.00003 ETH. And Across has at least 10 minutes to fill.
+        vm.expectRevert(AtlasAdapter.RelayFeeTooHigh.selector);
+        GUARD.trade(ACCOUNT, adapter, _out(0.01 ether, 0.00993 ether));
+        uint32 t = uint32(block.timestamp);
+        bytes memory soon = abi.encode(AtlasAdapter.Params(false, 0.01 ether, 0.00995 ether, address(0), t, t + 60, 0));
+        vm.expectRevert(AtlasAdapter.FillTooSoon.selector);
+        GUARD.trade(ACCOUNT, adapter, soon);
+        vm.stopPrank();
+    }
+
+    function test_home_throughTheGuard_theWethAcrossPaidBecomesTheAccountsEth() public {
+        if (!on) return;
+        vm.prank(operator);
+        vm.expectRevert(AtlasAdapter.NothingToUnwrap.selector);
+        GUARD.trade(ACCOUNT, adapter, _home());
+        vm.deal(address(this), 1 ether);
+        // A gift of a little WETH is not a trade: each trade refunds the operator's gas from the account.
+        IWrapped(WETH).deposit{value: 0.001 ether}();
+        IWrapped(WETH).transfer(ACCOUNT, 0.001 ether);
+        vm.prank(operator);
+        vm.expectRevert(AtlasAdapter.NothingToUnwrap.selector);
+        GUARD.trade(ACCOUNT, adapter, _home());
+        // Across pays a contract in WETH: 0.02 arrives.
+        IWrapped(WETH).deposit{value: 0.02 ether}();
+        IWrapped(WETH).transfer(ACCOUNT, 0.02 ether);
+        (AtlasAdapter.Call[] memory calls, AtlasAdapter.Route memory route) = adapter.plan(ACCOUNT, _home());
+        assertEq(calls.length, 1);
+        assertEq(calls[0].target, WETH);
+        assertEq(calls[0].value, 0);
+        assertEq(route.token, WETH);
+        assertTrue(route.open);
+        uint256 treasuryBefore = GUARD.treasury().balance;
+        vm.prank(operator);
+        int256 delta = GUARD.trade(ACCOUNT, adapter, _home());
+        assertEq(delta, 0.021 ether, "all the WETH became ETH");
+        assertEq(IWrapped(WETH).balanceOf(ACCOUNT), 0);
+        // The guard took its fee on the ETH that came in, as on a sale.
+        assertEq(GUARD.treasury().balance - treasuryBefore, (0.021 ether * uint256(GUARD.feeBps())) / 10_000);
+        // It runs with the owner's limits at zero too, as a sale does: money on its way home is never stuck.
+        IWrapped(WETH).deposit{value: 0.01 ether}();
+        IWrapped(WETH).transfer(ACCOUNT, 0.01 ether);
+        vm.prank(IOwnedAccount(ACCOUNT).owner());
+        GUARD.configure(ACCOUNT, SpinBotGuard.Limits(0, 0, uint64(block.timestamp + 1 days)));
+        vm.prank(operator);
+        assertEq(GUARD.trade(ACCOUNT, adapter, _home()), 0.01 ether);
     }
 }
 
-/// The message the signer signs for a Spinner's ATLAS address (apps/signer), the same here and there.
+/// The message the registrar signs for a Spinner's ATLAS address (apps/signer), the same here and there.
 contract AtlasAddressMessageTest is Test {
     function test_theSignersVector() public {
         vm.chainId(42161);
-        SpinAtlasFactory factory = new SpinAtlasFactory(address(1), 33002, bytes32(0), 33003, "", 500, 50);
+        SpinAtlasFactory factory = new SpinAtlasFactory(address(1), 33002, bytes32(0), 33003, "", 500);
         address f = 0x1111111111111111111111111111111111111111;
         vm.etch(f, address(factory).code);
         assertEq(

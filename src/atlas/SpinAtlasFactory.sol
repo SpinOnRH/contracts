@@ -2,7 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
-import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {AdminWithdrawable} from "../utils/Withdrawable.sol";
 import {SpinAtlasAccount} from "./SpinAtlasAccount.sol";
@@ -11,12 +11,12 @@ import {SpinAtlasAccount} from "./SpinAtlasAccount.sol";
  * @title SpinAtlasFactory
  * @notice Creates each Spinner's SpinAtlasAccount on Arbitrum, at an address fixed by the token id,
  * and holds what every account reads: the operators, each Spinner's ATLAS address, where and how a
- * deposit reaches ATLAS, the Uniswap pool fee of its swaps, the share of ETH that goes to the
- * treasury on the way home, the bounds of a transfer home, the gas fee, and the time of the last ping.
+ * deposit reaches ATLAS, the Uniswap pool fee of its swaps and how far a swap may be from
+ * Chainlink's price, the bounds of a transfer home, the gas fee, and the time of the last ping.
  *
- * A Spinner's ATLAS address is set once, and cannot be changed. Anyone can set it with a signature
- * of that address's own key over `atlasAddressMessage` (the key of the Spinner's ATLAS wallet
- * consents to be its address).
+ * A Spinner's ATLAS address is set once, and cannot be changed. Anyone can set it with the
+ * registrar's signature over `atlasAddressMessage`: the registrar is the key that knows every
+ * Spinner's ATLAS address, and no operator holds it.
  *
  * Operators and the admin ping it. Once it has had no ping for an account's `IDLE_PERIOD`, anyone
  * can send that account's funds home (`SpinAtlasAccount.sendHomeWhenIdle`).
@@ -40,14 +40,18 @@ contract SpinAtlasFactory is AdminWithdrawable {
     bytes public atlasOptions;
     /// The fee tier of the Uniswap pool of WETH and USDT0 the accounts swap in.
     uint24 public poolFee;
-    /// The share of the ETH an account sends home that goes to the treasury, in basis points.
-    uint16 public homeFeeBps;
+    /// The most a swap may give under Chainlink's ETH / USD price (USDT0 counted as one dollar), in basis
+    /// points, and the oldest price a swap takes, in seconds.
+    uint16 public maxSlippageBps = 50;
+    uint32 public priceMaxAge = 3 hours;
+    /// The key whose signature sets a Spinner's ATLAS address. None while zero: no address can be set.
+    address public registrar;
     /// The most a transfer home gives up to its relayer: `relayFeeBps` of the amount, plus `relayFeeFlat` (wei).
-    uint16 public relayFeeBps = 100;
-    uint64 public relayFeeFlat = 0.0001 ether;
-    /// The least ETH an account sends home in one transfer (after the treasury's share).
-    uint64 public minTransfer = 0.002 ether;
-    /// What each operator call of an account pays the operator, in wei, for the gas of the account's calls.
+    uint16 public relayFeeBps = 30;
+    uint64 public relayFeeFlat = 0.00003 ether;
+    /// The least ETH an account swaps to USDT0, and the least it sends home, in one call.
+    uint64 public minTransfer = 0.004 ether;
+    /// What a deposit pays the calling operator, in wei, for the gas of the account's calls in and home.
     uint64 public gasFee;
     /// When an operator or the admin last pinged.
     uint64 public lastPingAt;
@@ -57,7 +61,8 @@ contract SpinAtlasFactory is AdminWithdrawable {
     event AtlasAddressSet(uint256 indexed tokenId, address atlasAddress);
     event AtlasSet(uint32 eid, bytes32 composer, uint32 chainId, bytes options);
     event PoolFeeSet(uint24 poolFee);
-    event HomeFeeSet(uint16 homeFeeBps);
+    event SwapBoundsSet(uint16 maxSlippageBps, uint32 priceMaxAge);
+    event RegistrarSet(address registrar);
     event RelayFeeSet(uint16 relayFeeBps, uint64 relayFeeFlat, uint64 minTransfer);
     event GasFeeSet(uint64 gasFee);
     event Pinged(address indexed by);
@@ -74,21 +79,19 @@ contract SpinAtlasFactory is AdminWithdrawable {
         bytes32 atlasComposer_,
         uint32 atlasChainId_,
         bytes memory atlasOptions_,
-        uint24 poolFee_,
-        uint16 homeFeeBps_
+        uint24 poolFee_
     ) {
-        if (homeFeeBps_ > 10_000) revert ShareOverAll();
         implementation = implementation_;
         atlasEid = atlasEid_;
         atlasComposer = atlasComposer_;
         atlasChainId = atlasChainId_;
         atlasOptions = atlasOptions_;
         poolFee = poolFee_;
-        homeFeeBps = homeFeeBps_;
         lastPingAt = uint64(block.timestamp);
         emit AtlasSet(atlasEid_, atlasComposer_, atlasChainId_, atlasOptions_);
         emit PoolFeeSet(poolFee_);
-        emit HomeFeeSet(homeFeeBps_);
+        emit SwapBoundsSet(maxSlippageBps, priceMaxAge);
+        emit RelayFeeSet(relayFeeBps, relayFeeFlat, minTransfer);
     }
 
     modifier operatorOrAdmin() {
@@ -116,17 +119,18 @@ contract SpinAtlasFactory is AdminWithdrawable {
         emit AccountCreated(tokenId, account);
     }
 
-    /// @notice What the key of `atlasAddress` signs (EIP-191) to be `tokenId`'s ATLAS address here.
+    /// @notice What the registrar signs (EIP-191) to set `atlasAddress` as `tokenId`'s ATLAS address here.
     function atlasAddressMessage(uint256 tokenId, address atlasAddress) public view returns (bytes32) {
         return keccak256(abi.encode("spin.atlas.address", block.chainid, address(this), tokenId, atlasAddress));
     }
 
-    /// @notice Sets `tokenId`'s ATLAS address, once, with the signature of that address's own key over
-    /// `atlasAddressMessage`.
+    /// @notice Sets `tokenId`'s ATLAS address, once, with the registrar's signature over
+    /// `atlasAddressMessage`. Anyone can send it.
     function setAtlasAddress(uint256 tokenId, address atlasAddress, bytes calldata signature) external {
         if (atlasAddress == address(0)) revert ZeroAddress();
         bytes32 digest = MessageHashUtils.toEthSignedMessageHash(atlasAddressMessage(tokenId, atlasAddress));
-        if (!SignatureChecker.isValidSignatureNow(atlasAddress, digest, signature)) revert BadSignature();
+        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, signature);
+        if (err != ECDSA.RecoverError.NoError || signer == address(0) || signer != registrar) revert BadSignature();
         if (atlasAddressOf[tokenId] != address(0)) revert AtlasAddressIsSet();
         atlasAddressOf[tokenId] = atlasAddress;
         emit AtlasAddressSet(tokenId, atlasAddress);
@@ -153,11 +157,18 @@ contract SpinAtlasFactory is AdminWithdrawable {
         emit PoolFeeSet(poolFee_);
     }
 
-    function setHomeFee(uint16 homeFeeBps_) external {
+    function setSwapBounds(uint16 maxSlippageBps_, uint32 priceMaxAge_) external {
         if (msg.sender != admin) revert NotAdmin();
-        if (homeFeeBps_ > 10_000) revert ShareOverAll();
-        homeFeeBps = homeFeeBps_;
-        emit HomeFeeSet(homeFeeBps_);
+        if (maxSlippageBps_ > 10_000) revert ShareOverAll();
+        maxSlippageBps = maxSlippageBps_;
+        priceMaxAge = priceMaxAge_;
+        emit SwapBoundsSet(maxSlippageBps_, priceMaxAge_);
+    }
+
+    function setRegistrar(address registrar_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        registrar = registrar_;
+        emit RegistrarSet(registrar_);
     }
 
     function setRelayFee(uint16 relayFeeBps_, uint64 relayFeeFlat_, uint64 minTransfer_) external {
