@@ -115,6 +115,29 @@ npm run sign:whitelist -- <spinners address> <list.csv> [out.json]
 
 After a deploy, the scripts print the addresses to copy into the app's and the worker's settings.
 
+## The deployments after the December 2026 review
+
+`script/deploy-review.ts` deploys, on Robinhood Chain: the creator vault's implementation; UniswapAdapter,
+FoboAdapter, LongAdapter, PairLaunchAdapter, CallputAdapter, HyperliquidAdapter and AtlasAdapter;
+SpinBotGuardV2 with the deployed guard as its predecessor, and each adapter as its venue; and
+SpinPositions with its venues' adapters. The new adapters are venues of the deployed guard too; the
+earlier ones stay until `--retire`. A contract whose code is this build's is kept, and an earlier
+version goes to `replaced` in its file.
+
+```sh
+COSIGNER_ADDRESS=0x… npm run deploy:review                # dry run
+COSIGNER_ADDRESS=0x… npm run deploy:review -- --send
+npm run deploy:review -- --send --retire                  # once the worker and app use the new adapters
+npm run safe -- move --send                               # the new contracts' roles to the Safe
+
+bash script/deploy-review-rehearse.sh                     # all of it on a local fork, with keys of its own
+```
+
+A call that needs a contract's admin is sent when the deployer is the admin. When the admin is the
+Safe, the script prints the proposal to make. The rehearsal deploys on a fork, runs the script a
+second time (nothing may be sent), moves a live Spinner's account to the new guard as its holder
+does, and trades through both guards with the new adapters (`script/deploy-review-check.ts`).
+
 ## The admin Safe
 
 `script/safe.ts` makes one Safe (SafeL2 1.4.1) at the same address on Robinhood Chain, Arbitrum and

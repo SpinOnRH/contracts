@@ -22,7 +22,8 @@
     "deploy:perps": "node --import tsx script/deploy-perps.ts",
     "deploy:atlas": "node --import tsx script/deploy-atlas.ts",
     "perps:run": "node --import tsx script/perps-run.ts",
-    "safe": "node --import tsx script/safe.ts"
+    "safe": "node --import tsx script/safe.ts",
+    "deploy:review": "node --import tsx script/deploy-review.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

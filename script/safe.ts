@@ -27,6 +27,8 @@
  * `signer` makes. SAFE_OWNERS: more owner addresses, separated by commas (none by default).
  * SAFE_THRESHOLD: 2 by default. SAFE_SALT: 0 by default.
  *
+ * DEPLOYMENTS_DIR: read the deployment files there, not in deployments/.
+ *
  * `--fork` is for a rehearsal on local forks: the RPC's own chain id is used for each signature,
  * and nothing is written to deployments/.
  */
@@ -208,7 +210,7 @@ const chosen = () => CHAINS.map((c) => c.key).filter((k) => !onlyChain || k === 
 type Deployed = { chain: string; name: string; address: Address };
 
 const readJson = (file: string): Record<string, unknown> => {
-  const path = join(ROOT, "deployments", file);
+  const path = join(setting("DEPLOYMENTS_DIR", join(ROOT, "deployments")), file);
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
 };
 const isAddr = (v: unknown): v is Address => typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v);
@@ -234,14 +236,19 @@ const deployed = (): Deployed[] => {
   add("robinhood", "retired.positions", main.retired?.positions);
   each("robinhood", "replaced.", main.replaced);
 
-  const positions = readJson("positions-4663.json") as { spinPositions?: unknown; adapters?: unknown };
+  const positions = readJson("positions-4663.json") as { spinPositions?: unknown; adapters?: unknown; replaced?: { spinPositions?: unknown; adapters?: unknown }[] };
   add("robinhood", "SpinPositions", positions.spinPositions);
   each("robinhood", "positions.", positions.adapters);
+  (positions.replaced ?? []).forEach((r, i) => {
+    add("robinhood", `replaced.SpinPositions.${i}`, r.spinPositions);
+    each("robinhood", `replaced.positions.${i}.`, r.adapters);
+  });
 
   const atlas = readJson("atlas.json");
   add("arbitrum", "SpinAtlasFactory", atlas.SpinAtlasFactory);
   add("arbitrum", "SpinAtlasAccount", atlas.SpinAtlasAccount);
   add("robinhood", "AtlasAdapter", atlas.AtlasAdapter);
+  each("robinhood", "replaced.AtlasAdapter.", { ...((atlas.replaced as unknown[] | undefined) ?? []) });
 
   for (const [file, tag] of [["perps.json", ""], ["perps-v1.json", "v1."]] as const) {
     const perps = readJson(file) as Record<string, unknown> & { retired?: unknown };
@@ -250,6 +257,7 @@ const deployed = (): Deployed[] => {
     add("hyperevm", `${tag}SpinPerpsAccount`, perps.SpinPerpsAccount);
     add("robinhood", `${tag}HyperliquidAdapter`, perps.HyperliquidAdapter ?? perps.PerpsAdapter);
     each("robinhood", `${tag}HyperliquidAdapter.retired.`, perps.retired);
+    each("robinhood", `${tag}HyperliquidAdapter.replaced.`, { ...((perps.replaced as unknown[] | undefined) ?? []) });
   }
   return out;
 };
