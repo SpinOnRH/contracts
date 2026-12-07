@@ -118,6 +118,7 @@ contract FoboAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
     /// Universal Router commands.
     uint8 private constant V3_SWAP_EXACT_IN = 0x00;
     uint8 private constant WRAP_ETH = 0x0b;
+    uint8 private constant SWEEP = 0x04;
     uint8 private constant UNWRAP_WETH = 0x0c;
     uint8 private constant V4_SWAP = 0x10;
     /// v4-periphery actions.
@@ -170,8 +171,8 @@ contract FoboAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
             route = Route(p.token, Routes.pair(Routes.FOBO, hop), false);
         }
         bytes memory swap = m.pair == address(0) || p.hop.v4
-            ? (p.buy ? _v4Buy(p, m) : _v4Sell(p, m))
-            : (p.buy ? _v3ThenPoolBuy(p, m) : _poolThenV3Sell(account, p, m));
+            ? (p.buy ? _v4Buy(account, p, m) : _v4Sell(p, m))
+            : (p.buy ? _v3ThenPoolBuy(account, p, m) : _poolThenV3Sell(account, p, m));
         if (p.buy) {
             calls = new Call[](1);
             calls[0] = Call(router, p.amountIn, swap);
@@ -208,7 +209,7 @@ contract FoboAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
     // ── Swaps ────────────────────────────────────────────────────────
 
     /// One V4 path: ETH (through the hop, for a pair token), then the token in its own pool.
-    function _v4Buy(Params memory p, Market memory m) internal view returns (bytes memory) {
+    function _v4Buy(address account, Params memory p, Market memory m) internal view returns (bytes memory) {
         PathKey[] memory toPair = m.pair == address(0) ? new PathKey[](0) : _v4HopPath(p.hop, m.pair, true);
         PathKey[] memory path = new PathKey[](toPair.length + 1);
         for (uint256 i; i < toPair.length; i++) path[i] = toPair[i];
@@ -217,7 +218,11 @@ contract FoboAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
         a[0] = abi.encode(ExactInputParams(address(0), path, new uint256[](0), _uint128(p.amountIn), _uint128(p.minOut)));
         a[1] = abi.encode(address(0), p.amountIn);
         a[2] = abi.encode(p.token, p.minOut);
-        return _v4Only(abi.encodePacked(SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL), a);
+        // The ETH the pools did not take goes back to the account.
+        bytes[] memory inputs = new bytes[](2);
+        inputs[0] = abi.encode(abi.encodePacked(SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL), a);
+        inputs[1] = abi.encode(address(0), account, uint256(0));
+        return abi.encodeCall(IUniversalRouterFobo.execute, (abi.encodePacked(V4_SWAP, SWEEP), inputs, block.timestamp));
     }
 
     /// The token in its own pool, then (for a pair token) the hop back to ETH: one V4 path.
@@ -234,9 +239,10 @@ contract FoboAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
     }
 
     /// V3 from wrapped ETH to the pair token, kept in the router; then V4 spends all of it on the token.
-    function _v3ThenPoolBuy(Params memory p, Market memory m) internal view returns (bytes memory) {
-        bytes memory commands = abi.encodePacked(WRAP_ETH, V3_SWAP_EXACT_IN, V4_SWAP);
-        bytes[] memory inputs = new bytes[](3);
+    /// The wrapped ETH the V3 pools did not take goes back to the account as ETH.
+    function _v3ThenPoolBuy(address account, Params memory p, Market memory m) internal view returns (bytes memory) {
+        bytes memory commands = abi.encodePacked(WRAP_ETH, V3_SWAP_EXACT_IN, V4_SWAP, UNWRAP_WETH);
+        bytes[] memory inputs = new bytes[](4);
         inputs[0] = abi.encode(ADDRESS_THIS, p.amountIn);
         inputs[1] = abi.encode(ADDRESS_THIS, p.amountIn, uint256(0), _v3Path(p.hop, m.pair, true), false, new uint256[](0));
         PathKey[] memory path = new PathKey[](1);
@@ -246,6 +252,7 @@ contract FoboAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
         a[1] = abi.encode(ExactInputParams(m.pair, path, new uint256[](0), OPEN_DELTA, _uint128(p.minOut)));
         a[2] = abi.encode(p.token, p.minOut);
         inputs[2] = abi.encode(abi.encodePacked(SETTLE, SWAP_EXACT_IN, TAKE_ALL), a);
+        inputs[3] = abi.encode(account, uint256(0));
         return abi.encodeCall(IUniversalRouterFobo.execute, (commands, inputs, block.timestamp));
     }
 

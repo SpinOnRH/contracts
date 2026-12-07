@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {ThinPools} from "./ThinPools.sol";
 import {SpinBotGuard, IERC6551Registry} from "../../src/bots/SpinBotGuard.sol";
 import {FoboAdapter} from "../../src/bots/adapters/FoboAdapter.sol";
 import {HookList} from "../../src/bots/HookList.sol";
@@ -30,7 +31,7 @@ interface IRegistryCreateAccountFobo {
  *
  *   RPC_URL=<archive rpc> npm run test
  */
-contract FoboFork is Test {
+contract FoboFork is Test, ThinPools {
     IERC6551Registry constant REGISTRY = IERC6551Registry(0x000000006551c19487814612e58FE06813775758);
     address constant ACCOUNT_V3 = 0x41C8f39463A868d3A88af00cd0fe7102F30E44eC;
     uint256 constant PINNED_BLOCK = 110_800_000;
@@ -202,6 +203,37 @@ contract FoboFork is Test {
         assertLt(back, 0.947e18);
         (, IVenueAdapter.Route memory route) = fobo.plan(account, _params(WHUFF, NVDA, _nvdaHop(), true, 1, 1));
         assertEq(route.id, Routes.pair(Routes.FOBO, Routes.uniswap(false, 500, 0, address(0), address(0), 0, 0, address(0))));
+    }
+
+    /// A buy of 0.1 ETH through a hop that takes about 0.02 ETH: the rest is back in the account as ETH.
+    function _buyThroughAThinHop(FoboAdapter.Hop memory h) internal {
+        uint256 ethBefore = account.balance;
+        (bool ok,) = _trade(_params(HMM, USDG, h, true, 0.1 ether, 1), TWO_POOLS_GAS);
+        assertTrue(ok, "the buy goes through");
+        uint256 spent = ethBefore - account.balance;
+        assertGt(IERC20(HMM).balanceOf(account), 0, "the token came");
+        assertGt(spent, 0.015 ether, "for what the hop took");
+        assertLt(spent, 0.03 ether, "and no more: the rest is back in the account");
+        assertEq(UNIVERSAL_ROUTER.balance, 0, "no ETH is left in the router");
+        assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
+    }
+
+    function test_ethAV4HopDoesNotTakeGoesBackToTheAccount() public forked {
+        _thinV4EthUsdg();
+        FoboAdapter.Hop memory h;
+        h.v4 = true;
+        h.fee = THIN_V4_FEE;
+        h.tickSpacing = THIN_V4_SPACING;
+        _buyThroughAThinHop(h);
+    }
+
+    function test_wrappedEthAV3HopDoesNotTakeGoesBackToTheAccount() public forked {
+        FoboAdapter.Hop memory h;
+        h.via = _thinV3ViaToUsdg();
+        h.viaFee = THIN_V3_FEE;
+        h.fee = THIN_V3_FEE;
+        _buyThroughAThinHop(h);
+        assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "no wrapped ETH is left in the router");
     }
 
     function test_onlyAPoolFoboHookMadeForTheTokenIsTraded() public forked {

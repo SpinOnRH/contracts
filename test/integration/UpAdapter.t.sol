@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {ThinPools} from "./ThinPools.sol";
 import {SpinBotGuard, IERC6551Registry} from "../../src/bots/SpinBotGuard.sol";
 import {UpAdapter} from "../../src/bots/adapters/UpAdapter.sol";
 import {IERC20} from "../../src/interfaces/IERC20.sol";
@@ -47,7 +48,7 @@ contract AttackerToken is ERC20 {
  *
  *   RPC_URL=<archive rpc> npm run test
  */
-contract UpAdapterFork is Test {
+contract UpAdapterFork is Test, ThinPools {
     IERC6551Registry constant REGISTRY = IERC6551Registry(0x000000006551c19487814612e58FE06813775758);
     address constant ACCOUNT_V3 = 0x41C8f39463A868d3A88af00cd0fe7102F30E44eC;
     uint256 constant PINNED_BLOCK = 89_100_000;
@@ -217,6 +218,20 @@ contract UpAdapterFork is Test {
         vm.prank(operator);
         guard.trade(account, up, sellCl);
         assertEq(IERC20(UP).balanceOf(account), 0, "sold through the concentrated pool");
+    }
+
+    function test_ethAConcentratedPoolDoesNotTakeGoesBackToTheAccount() public forked {
+        address token = _thinUpWethToken(200);
+        uint256 ethBefore = account.balance;
+        // Five times what the pool's range can take.
+        vm.prank(operator);
+        guard.trade(account, up, _params(true, true, token, 200, false, 0.1 ether, 1));
+        uint256 spent = ethBefore - account.balance;
+        assertGt(IERC20(token).balanceOf(account), 0.015 ether, "the pool's tokens came");
+        assertLt(spent, 0.025 ether, "for what the pool took and the fee on that: the rest is back in the account");
+        assertGt(spent, 0.015 ether);
+        assertEq(CL_ROUTER.balance, 0, "nothing is left in the router");
+        assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
     }
 
     function test_v2PoolBuysAndSells() public forked {

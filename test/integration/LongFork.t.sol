@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {ThinPools} from "./ThinPools.sol";
 import {SpinBotGuard, IERC6551Registry} from "../../src/bots/SpinBotGuard.sol";
 import {UniswapAdapter} from "../../src/bots/adapters/UniswapAdapter.sol";
 import {IPonsFactory} from "../../src/bots/adapters/PonsAdapter.sol";
@@ -30,7 +31,7 @@ interface IRegistryCreateAccountLong {
  *
  *   RPC_URL=<archive rpc> npm run test
  */
-contract LongFork is Test {
+contract LongFork is Test, ThinPools {
     IERC6551Registry constant REGISTRY = IERC6551Registry(0x000000006551c19487814612e58FE06813775758);
     address constant ACCOUNT_V3 = 0x41C8f39463A868d3A88af00cd0fe7102F30E44eC;
     uint256 constant PINNED_BLOCK = 106600000;
@@ -201,6 +202,30 @@ contract LongFork is Test {
 
     function test_aLeveragedTokenPairThroughUsdgInOneV4Path() public forked {
         _roundTrip(OPENAI_LONG, OPENAI_X1L, 0.01 ether, _openAiViaUsdgV4());
+    }
+
+    /// A buy of 0.1 ETH through a hop that takes about 0.02 ETH: the rest is back in the account as ETH.
+    function _buyThroughAThinHop(LongAdapter.Hop memory h) internal {
+        uint256 ethBefore = account.balance;
+        vm.prank(operator);
+        guard.trade(account, long, _params(true, USDG_LONG, 0.1 ether, 1, h));
+        uint256 spent = ethBefore - account.balance;
+        assertGt(IERC20(USDG_LONG).balanceOf(account), 0, "the token came");
+        assertGt(spent, 0.015 ether, "for what the hop took");
+        assertLt(spent, 0.03 ether, "and no more: the rest is back in the account");
+        assertEq(UNIVERSAL_ROUTER.balance, 0, "no ETH is left in the router");
+        assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
+    }
+
+    function test_ethAV4HopDoesNotTakeGoesBackToTheAccount() public forked {
+        _thinV4EthUsdg();
+        _buyThroughAThinHop(LongAdapter.Hop(true, address(0), THIN_V4_FEE, THIN_V4_SPACING, address(0), 0, 0, address(0)));
+    }
+
+    function test_wrappedEthAV3HopDoesNotTakeGoesBackToTheAccount() public forked {
+        address via = _thinV3ViaToUsdg();
+        _buyThroughAThinHop(LongAdapter.Hop(false, via, THIN_V3_FEE, 0, address(0), THIN_V3_FEE, 0, address(0)));
+        assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "no wrapped ETH is left in the router");
     }
 
     function test_theMarketIsDopplers() public forked {

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
+import {ThinPools} from "./ThinPools.sol";
 import {SpinBotGuard, IERC6551Registry} from "../../src/bots/SpinBotGuard.sol";
 import {UniswapAdapter} from "../../src/bots/adapters/UniswapAdapter.sol";
 import {HookList, HookListUser, IHookList} from "../../src/bots/HookList.sol";
@@ -92,7 +93,7 @@ interface IPermit2Allowance {
  *
  *   RPC_URL=<archive rpc> npm run test
  */
-contract UniswapAdapterFork is Test {
+contract UniswapAdapterFork is Test, ThinPools {
     IERC6551Registry constant REGISTRY = IERC6551Registry(0x000000006551c19487814612e58FE06813775758);
     address constant ACCOUNT_V3 = 0x41C8f39463A868d3A88af00cd0fe7102F30E44eC;
     uint256 constant PINNED_BLOCK = 90025435;
@@ -421,6 +422,18 @@ contract UniswapAdapterFork is Test {
         assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "nothing is left in the router");
         assertEq(UNIVERSAL_ROUTER.balance, 0);
         assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
+    }
+
+    function test_ethAV4PoolDoesNotTakeGoesBackToTheAccount() public forked {
+        address token = _thinV4EthToken();
+        uint256 ethBefore = account.balance;
+        // Five times what the pool's range can take.
+        _trade(_v4(token, THIN_V4_FEE, THIN_V4_SPACING, address(0)), true, 0.1 ether);
+        uint256 spent = ethBefore - account.balance;
+        assertGt(IERC20(token).balanceOf(account), 0.015 ether, "the pool's tokens came");
+        assertLt(spent, 0.025 ether, "for what the pool took and the fee on that: the rest is back in the account");
+        assertGt(spent, 0.015 ether);
+        assertEq(UNIVERSAL_ROUTER.balance, 0, "nothing is left in the router");
     }
 
     function test_aMinimumTheMarketCannotMeetReverts() public forked {
