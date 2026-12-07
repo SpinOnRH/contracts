@@ -10,6 +10,7 @@
  *   npm run safe -- propose <chain> <contract> "<function>(<types>)" [arguments…]
  *                                                # the first signature, written to safe-tx.local/
  *   npm run safe -- execute <file> [--send]      # the second signature, and the send
+ *   npm run safe -- undelegate [--send]          # remove the deployer's EIP-7702 delegation
  *
  * `create`, `move` and `execute` print their plan and send nothing without `--send`. `propose`
  * sends nothing: it signs and writes a file. `--chain <name>` limits `roles`, `create` and `move` to
@@ -667,7 +668,33 @@ const cmdExecute = async () => {
   console.log(`  executed: ${sent}`);
 };
 
-const commands: Record<string, () => void | Promise<void>> = { signer: cmdSigner, roles: cmdRoles, create: cmdCreate, move: cmdMove, propose: cmdPropose, execute: cmdExecute };
+/** Removes the deployer's EIP-7702 delegation: an authorization for the zero address, which clears the account's code. */
+const cmdUndelegate = async () => {
+  const deployer = deployerAccount();
+  for (const key of chosen()) {
+    const n = await net(key);
+    const code = await n.pub.getCode({ address: deployer.address });
+    if (!code || code === "0x") {
+      console.log(`${n.name}: the deployer has no delegation`);
+      continue;
+    }
+    if (!code.startsWith("0xef0100") || code.length !== 48) throw new Error(`${n.name}: the deployer's code is not a delegation`);
+    console.log(`${n.name}: the deployer delegates to ${getAddress(`0x${code.slice(8)}`)}`);
+    if (!sending) {
+      console.log("  to send: an authorization for the zero address");
+      continue;
+    }
+    const w = wallet(n, deployer);
+    const authorization = await w.signAuthorization({ account: deployer, contractAddress: zeroAddress, executor: "self" });
+    const hash = await w.sendTransaction({ account: deployer, chain: n.pub.chain, to: deployer.address, authorizationList: [authorization] });
+    const receipt = await n.pub.waitForTransactionReceipt({ hash });
+    const left = await n.pub.getCode({ address: deployer.address });
+    if (receipt.status !== "success" || (left && left !== "0x")) throw new Error(`${n.name}: ${hash} did not remove the delegation`);
+    console.log(`  removed (${hash})`);
+  }
+};
+
+const commands: Record<string, () => void | Promise<void>> = { signer: cmdSigner, roles: cmdRoles, create: cmdCreate, move: cmdMove, propose: cmdPropose, execute: cmdExecute, undelegate: cmdUndelegate };
 const run = command ? commands[command] : undefined;
 if (!run) {
   console.error(`npm run safe -- <${Object.keys(commands).join(" | ")}>`);
