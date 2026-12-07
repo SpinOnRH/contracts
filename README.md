@@ -114,3 +114,28 @@ npm run sign:whitelist -- <spinners address> <list.csv> [out.json]
 ```
 
 After a deploy, the scripts print the addresses to copy into the app's and the worker's settings.
+
+## The admin Safe
+
+`script/safe.ts` makes one Safe (SafeL2 1.4.1) at the same address on Robinhood Chain, Arbitrum and
+HyperEVM, and gives it the admin and owner roles that the deployer holds. Its owners are the deployer
+and a second signer, whose key `signer` makes in the macOS keychain. A transaction of the Safe needs
+both signatures, in two steps: `propose` signs with the second signer and writes a file, and
+`execute` reads the file, signs with the deployer's key and sends.
+
+```sh
+npm run safe -- signer                       # once: the second signer's key
+npm run safe -- roles                        # who holds each role, on the three chains
+npm run safe -- create                       # dry run; with --send, deploys the Safe on each chain
+npm run safe -- move                         # dry run; with --send, gives each role to the Safe
+
+npm run safe -- propose robinhood SpinBotGuard "setPaused(bool)" true
+npm run safe -- execute safe-tx.local/<file>.json            # dry run
+npm run safe -- execute safe-tx.local/<file>.json --send
+
+bash script/safe-rehearse.sh                 # all of it on local forks, with its checks
+```
+
+`create` sends one empty transaction with both signatures on each chain, and `move` gives a role only
+to a Safe that has executed it. Keep a copy of the second signer's key in a second place: with two
+owners and a threshold of two, the Safe needs both keys.
