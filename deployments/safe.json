@@ -1,0 +1,15 @@
+{
+  "address": "0xb4394A217e47060490426fC18ac358993f81C982",
+  "version": "1.4.1",
+  "owners": [
+    "0x150E759e7a54de09D43FB5758083D467Ad83B00E",
+    "0x7447691f1B8C49e6F4589619ED05396239Eb6301"
+  ],
+  "threshold": 2,
+  "salt": "0",
+  "chains": [
+    "robinhood",
+    "arbitrum",
+    "hyperevm"
+  ]
+}
