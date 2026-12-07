@@ -201,7 +201,7 @@ if (registrar)
 else console.log("  setRegistrar: ATLAS_REGISTRAR is not set (no ATLAS address can be set until it is)");
 
 console.log("2. The adapter (Robinhood Chain)");
-const adapter = factory && implementation && (await deploy(home, "AtlasAdapter", A.adapter, [SPOKE_HOME, WETH_HOME, 42161n, WETH_ARB, factory, implementation]));
+const adapter = factory && implementation && (await deploy(home, "AtlasAdapter", A.adapter, [SPOKE_HOME, WETH_HOME, 42161n, WETH_ARB, factory, implementation, COLLECTION]));
 await call(home, adapter || undefined, A.adapter.abi, "setTreasury", [TREASURY], async () => same(await read(home, adapter as Address, A.adapter.abi, "treasury"), TREASURY));
 
 console.log("3. The two chains agree");

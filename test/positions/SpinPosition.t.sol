@@ -182,7 +182,7 @@ contract SpinPositionTest is Test {
 
         position = positions.create(ID);
         vm.prank(account);
-        position.configure(STABLE, uint64(block.timestamp + 30 days));
+        position.configure(STABLE, uint64(block.timestamp + 30 days), type(uint256).max);
         usdg.mint(address(position), 1_000 * E6);
         vm.deal(address(position), 0.002 ether);
     }
@@ -233,20 +233,20 @@ contract SpinPositionTest is Test {
         vm.expectRevert();
         positions.create(ID);
         vm.expectRevert(SpinPosition.AlreadyInitialized.selector);
-        position.initialize(99);
+        position.initialize(address(spinners), 99);
     }
 
     function test_onlyTheAccountConfiguresAndWithdraws() public {
         vm.prank(holder);
         vm.expectRevert(SpinPosition.NotOwner.selector);
-        position.configure(BALANCED, uint64(block.timestamp + 1 days));
+        position.configure(BALANCED, uint64(block.timestamp + 1 days), type(uint256).max);
         vm.prank(holder);
         vm.expectRevert(SpinPosition.NotOwner.selector);
         position.withdraw(address(0), 1e18, "");
         vm.prank(account);
         // Class 0 means "not listed": it can never be allowed.
         vm.expectRevert(SpinPosition.BadClasses.selector);
-        position.configure(STABLE | 1, uint64(block.timestamp + 1 days));
+        position.configure(STABLE | 1, uint64(block.timestamp + 1 days), type(uint256).max);
     }
 
     function test_theOwnerWithdrawsEthAnyTimeAndTokensWhileIdle() public {
@@ -392,14 +392,14 @@ contract SpinPositionTest is Test {
         assertEq(bytes4(reason), SpinPosition.ClassNotAllowed.selector);
 
         vm.prank(account);
-        position.configure(BALANCED, uint64(block.timestamp + 30 days));
+        position.configure(BALANCED, uint64(block.timestamp + 30 days), type(uint256).max);
         assertTrue(_run(SpinPosition.Kind.Manage, address(balancedVault), MorphoVaultAdapter.Action.In, 100 * E6));
     }
 
     function test_theAllowedClassesNeedNotBeInOrder() public {
         // Class 2 only, without class 1: a set, not a highest level.
         vm.prank(account);
-        position.configure(1 << 2, uint64(block.timestamp + 30 days));
+        position.configure(1 << 2, uint64(block.timestamp + 30 days), type(uint256).max);
         assertEq(bytes4(_reason(SpinPosition.Kind.Manage, address(stable), MorphoVaultAdapter.Action.In, 100 * E6)), SpinPosition.ClassNotAllowed.selector);
         assertTrue(_run(SpinPosition.Kind.Manage, address(balancedVault), MorphoVaultAdapter.Action.In, 100 * E6));
 
@@ -410,7 +410,7 @@ contract SpinPositionTest is Test {
         assertTrue(_run(SpinPosition.Kind.Manage, address(balancedVault), MorphoVaultAdapter.Action.Out, 0));
         assertEq(bytes4(_reason(SpinPosition.Kind.Manage, address(later), MorphoVaultAdapter.Action.In, 100 * E6)), SpinPosition.ClassNotAllowed.selector);
         vm.prank(account);
-        position.configure(1 << 9, uint64(block.timestamp + 30 days));
+        position.configure(1 << 9, uint64(block.timestamp + 30 days), type(uint256).max);
         assertTrue(_run(SpinPosition.Kind.Manage, address(later), MorphoVaultAdapter.Action.In, 100 * E6));
     }
 
@@ -456,11 +456,11 @@ contract SpinPositionTest is Test {
         assertEq(bytes4(_reason(SpinPosition.Kind.Manage, address(stable), MorphoVaultAdapter.Action.In, 1)), SpinPosition.NotEnabled.selector);
 
         vm.prank(account);
-        position.configure(0, uint64(block.timestamp + 30 days));
+        position.configure(0, uint64(block.timestamp + 30 days), type(uint256).max);
         assertEq(bytes4(_reason(SpinPosition.Kind.Manage, address(stable), MorphoVaultAdapter.Action.In, 1)), SpinPosition.NotEnabled.selector);
 
         vm.prank(account);
-        position.configure(STABLE, uint64(block.timestamp + 30 days));
+        position.configure(STABLE, uint64(block.timestamp + 30 days), type(uint256).max);
         spinners.set(ID, buyer, true); // sold
         assertEq(bytes4(_reason(SpinPosition.Kind.Manage, address(stable), MorphoVaultAdapter.Action.In, 1)), SpinPosition.NotEnabled.selector);
 
@@ -604,7 +604,7 @@ contract SpinPositionTest is Test {
         vm.deal(address(position), float);
         // ... and while it waits, the float stays, even with operators switched off.
         vm.startPrank(account);
-        position.configure(0, 0);
+        position.configure(0, 0, type(uint256).max);
         position.requestEscape();
         vm.expectRevert(SpinPosition.EscapePending.selector);
         position.withdrawEth(1);
@@ -668,7 +668,7 @@ contract SpinPositionTest is Test {
         assertEq(fresh.owner(), account, "owned by the same Spinner's account");
         assertFalse(fresh.retired());
         vm.prank(account);
-        fresh.configure(STABLE, uint64(block.timestamp + 30 days));
+        fresh.configure(STABLE, uint64(block.timestamp + 30 days), type(uint256).max);
         usdg.mint(address(fresh), 200 * E6);
         _in(200 * E6);
         assertEq(fresh.deployed(), 200 * E6, "operators run on the new position");
@@ -684,7 +684,7 @@ contract SpinPositionTest is Test {
         spinners.set(ID, buyer, true);
         SpinPosition fresh = positions.create(ID);
         vm.prank(account);
-        fresh.configure(STABLE, uint64(block.timestamp + 30 days));
+        fresh.configure(STABLE, uint64(block.timestamp + 30 days), type(uint256).max);
         usdg.mint(address(fresh), 1_000 * E6);
         _in(1_000 * E6);
         uint256 shares = vault.balanceOf(address(fresh));
@@ -716,7 +716,7 @@ contract SpinPositionTest is Test {
         vm.deal(address(position), 0.001 ether); // exactly maxGasRefund
         vm.startPrank(account);
         position.requestEscape();
-        position.configure(0, 0); // operators off
+        position.configure(0, 0, type(uint256).max); // operators off
         vm.stopPrank();
         vm.txGasPrice(1 gwei);
         for (uint256 i; i < 5; i++) {
@@ -740,7 +740,7 @@ contract SpinPositionTest is Test {
     function test_onlyTheSpinnersCurrentPositionRetiresIt() public {
         vm.prank(operator);
         vm.expectRevert(SpinPositions.NotPosition.selector);
-        positions.retire(ID);
+        positions.retire(address(spinners), ID);
     }
 
     function test_anOwnersFullWithdrawalCountsWhatTheVenueLeftUnsold() public {

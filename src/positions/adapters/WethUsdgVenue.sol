@@ -157,7 +157,8 @@ abstract contract WethUsdgVenue is AdminWithdrawable {
     function _swapWethUsdg(ISwapPool pool, bool wethIsToken0, bool wethIn, uint256 amountIn, uint256 oracle) internal {
         uint256 out = _swap(pool, wethIn == wethIsToken0, amountIn);
         // The average price, USDG per ETH with 18 decimals; it must sit in the band, on the side that hurts us.
-        uint256 price = wethIn ? Math.mulDiv(out, 1e30, amountIn) : Math.mulDiv(amountIn, 1e30, out);
+        // One base unit of what came out is allowed for the swap's own rounding, which is all of a very small swap's result.
+        uint256 price = wethIn ? Math.mulDiv(out + 1, 1e30, amountIn) : Math.mulDiv(amountIn, 1e30, out + 1);
         uint256 band = (oracle * maxDeviationBps) / 10_000;
         if (wethIn ? price + band < oracle : price > oracle + band) revert PriceOff();
     }

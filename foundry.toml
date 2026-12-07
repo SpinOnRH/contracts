@@ -20,8 +20,10 @@ via_ir = true
 # The USDG position venues' adapters are compiled for size: at a million runs the UP gauge adapters
 # pass the 24,576-byte limit on deployed code (EIP-170), which forge's tests do not enforce but
 # every chain does. They run a few times a day, so their gas matters little.
-additional_compiler_profiles = [{ name = "size", optimizer_runs = 200 }]
+additional_compiler_profiles = [{ name = "size", optimizer_runs = 200 }, { name = "guard", optimizer_runs = 20000 }]
 compilation_restrictions = [
+  # SpinBotGuardV2 at a million runs is within 2,000 bytes of the limit on deployed code (EIP-170).
+  { paths = "src/bots/SpinBotGuardV2.sol", optimizer_runs = 20000 },
   { paths = "src/positions/adapters/**", optimizer_runs = 200 },
   # HyperEVM's fast blocks take 3,000,000 gas: a deployment must fit one. The accounts' calls are few.
   { paths = "src/perps/**", optimizer_runs = 200 },

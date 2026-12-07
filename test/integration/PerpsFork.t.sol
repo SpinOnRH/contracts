@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IVenueAdapter} from "../../src/bots/IVenueAdapter.sol";
-import {PerpsAdapter} from "../../src/bots/adapters/PerpsAdapter.sol";
+import {HyperliquidAdapter} from "../../src/bots/adapters/HyperliquidAdapter.sol";
 import {SpinPerpsAccount, ICoreDepositWallet, ISpokePool} from "../../src/perps/SpinPerpsAccount.sol";
 import {SpinPerpsFactory} from "../../src/perps/SpinPerpsFactory.sol";
 import {SpinPerpsInbox, IERC6551RegistryAccount} from "../../src/perps/SpinPerpsInbox.sol";
@@ -126,7 +126,7 @@ contract PerpsHomeFork is Test {
     address constant USDC_PERPS = 0xb88339CB7199b77E23DB6E890353E22632Ba630f;
 
     SpinPerpsInbox inbox;
-    PerpsAdapter adapter;
+    HyperliquidAdapter adapter;
     address perpsFactory = makeAddr("perpsFactory");
     address perpsImplementation = makeAddr("perpsImplementation");
     bool forked;
@@ -137,8 +137,8 @@ contract PerpsHomeFork is Test {
         vm.createSelectFork(rpc);
         forked = true;
         inbox = new SpinPerpsInbox(SPOKE_POOL, USDG, REGISTRY, ACCOUNT_V3, COLLECTION);
-        adapter = new PerpsAdapter(
-            SPOKE_POOL, address(USDG), inbox, 999, USDC_PERPS, perpsFactory, perpsImplementation, bytes32(uint256(1))
+        adapter = new HyperliquidAdapter(
+            SPOKE_POOL, address(USDG), inbox, 999, USDC_PERPS, perpsFactory, perpsImplementation, bytes32(uint256(1)), COLLECTION
         );
     }
 
@@ -151,7 +151,7 @@ contract PerpsHomeFork is Test {
         if (!forked) return;
         deal(address(USDG), ACCOUNT, 200e6);
         bytes memory params = abi.encode(
-            PerpsAdapter.Params(false, 200e6, 199_860_000, address(0), uint32(block.timestamp), uint32(block.timestamp + 1 hours), 0)
+            HyperliquidAdapter.Params(false, 200e6, 199_860_000, address(0), uint32(block.timestamp), uint32(block.timestamp + 1 hours), 0)
         );
         (IVenueAdapter.Call[] memory calls,) = adapter.plan(ACCOUNT, params);
         uint256 poolBefore = USDG.balanceOf(SPOKE_POOL);

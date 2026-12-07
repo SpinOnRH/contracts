@@ -56,6 +56,11 @@ const ASSETS: { name: string; index: number; token: Address }[] = [
 /** The dollar token, and the fee tier of its Uniswap V3 pool against ETH: the route the bots buy and sell it through. */
 const USDG: Address = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
 const USDG_FEE = 100;
+/** Chainlink's ETH / USD and USDG / USD feeds, for the floor of a home's sale; the floor's first settings (the admin's to change). */
+const ETH_USD: Address = "0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9";
+const USDG_USD: Address = "0x61B7e5650328764B076A108EFF5fa7282a1B9aD2";
+const HOME_MAX_SLIPPAGE_BPS = 200;
+const HOME_MAX_FEED_AGE = 25 * 3600;
 const ZERO: Address = "0x0000000000000000000000000000000000000000";
 /** Routes.uniswap(false, USDG_FEE, 0, 0, 0, 0, 0, 0). */
 const ROUTE = keccak256(
@@ -176,13 +181,14 @@ if (!same(admin, deployer.address))
 const perpsFile = join(ROOT, "deployments", "perps.json");
 const perps = existsSync(perpsFile)
   ? (JSON.parse(readFileSync(perpsFile, "utf8")) as {
+      HyperliquidAdapter?: Address | { address?: Address };
+      /** The adapter's name until its second version. */
       PerpsAdapter?: Address | { address?: Address };
     })
   : undefined;
+const hyperliquid = perps?.HyperliquidAdapter ?? perps?.PerpsAdapter;
 const perpsAdapter =
-  typeof perps?.PerpsAdapter === "string"
-    ? perps.PerpsAdapter
-    : perps?.PerpsAdapter?.address;
+  typeof hyperliquid === "string" ? hyperliquid : hyperliquid?.address;
 if (perpsAdapter) {
   const theirs = (await read(
     perpsAdapter,
@@ -198,13 +204,13 @@ if (perpsAdapter) {
     "route",
   )) as Hex;
   console.log(
-    `the dollar token's route ${ROUTE}: ${same(theirs, ROUTE) ? "the same as PerpsAdapter's" : `NOT PerpsAdapter's (${theirs})`}`,
+    `the dollar token's route ${ROUTE}: ${same(theirs, ROUTE) ? "the same as HyperliquidAdapter's" : `NOT HyperliquidAdapter's (${theirs})`}`,
   );
   if (!same(theirs, ROUTE))
     throw new Error("the route is not the one the perps adapter uses");
 } else
   console.log(
-    `the dollar token's route ${ROUTE} (no PerpsAdapter to compare with)`,
+    `the dollar token's route ${ROUTE} (no HyperliquidAdapter to compare with)`,
   );
 
 let claims = await keptAt("CallputClaims");
@@ -234,6 +240,10 @@ adapter ??= await deploy("CallputAdapter", A, [
   uniswap,
   ROUTE,
   USDG_FEE,
+  ETH_USD,
+  USDG_USD,
+  HOME_MAX_SLIPPAGE_BPS,
+  HOME_MAX_FEED_AGE,
 ]);
 if (!same(await read(claims, C.abi, "treasury"), TREASURY))
   await call(claims, C.abi, "setTreasury", [TREASURY], "CallputClaims");

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import {IVenueAdapter} from "../IVenueAdapter.sol";
+import {IVenueExit} from "../IVenueExit.sol";
 import {AdminWithdrawable} from "../../utils/Withdrawable.sol";
 import {CallputClaims} from "./CallputClaims.sol";
 import {UniswapAdapter} from "./UniswapAdapter.sol";
@@ -93,6 +96,20 @@ interface ICallputSettleManager {
     ) external payable;
 }
 
+interface ICallputPriceFeed {
+    function decimals() external view returns (uint8);
+    function latestRoundData() external view returns (uint80, int256 answer, uint256, uint256 updatedAt, uint80);
+}
+
+interface ICallputTokenDecimals {
+    function decimals() external view returns (uint8);
+    function balanceOf(address account) external view returns (uint256);
+}
+
+interface ICallputGuardCredit {
+    function credit(address account, address token, bytes32 route) external view returns (uint256);
+}
+
 /**
  * @title CallputAdapter
  * @notice Buys, sells and settles option spreads on Callput from a Spinner's token-bound account,
@@ -123,17 +140,22 @@ interface ICallputSettleManager {
  * path is the dollar token alone (so it was paid in that token, not in ETH or another token), and
  * the amount is the request's own. The first call marks the request in CallputClaims, which
  * allows it once. The sale is the one UniswapAdapter plans for the dollar token's pool, for at
- * least `minEthOut`.
+ * least `minEthOut` and at least the floor: the amount's value in ETH by the two price feeds (the
+ * dollar token's and ETH's, in USD), less `maxSlippageBps`. An answer older than `maxFeedAge`
+ * stops the sale; with `maxSlippageBps` at 10,000 there is no floor and no feed is read. The
+ * account must still hold the amount over the dollar token it holds a credit for on `route`
+ * (what the bot bought and has not spent), so that the sale is of what Callput paid.
  *
  * `route` is the one route (see `Routes`) whose credit the guard takes the dollar token from on
  * an open, and gives it to on a settle: the route the bot buys and sells the dollar token
- * through. A close and a home name no token to the guard.
+ * through. A close and a home name no token to the guard. A close's only ETH is Callput's request
+ * fee, which `exitCost` names (`IVenueExit`).
  *
- * The admin sets the route, the dollar token's pool fee, and each asset's option token (an asset
- * with none cannot be traded), and can withdraw any ETH or ERC-20 tokens sent to this contract, to
+ * The admin sets the route, the dollar token's pool fee, the floor's two settings, and each asset's
+ * option token (an asset with none cannot be traded), and can withdraw any ETH or ERC-20 tokens sent to this contract, to
  * the treasury it sets only.
  */
-contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
+contract CallputAdapter is IVenueAdapter, IVenueExit, AdminWithdrawable {
     enum Action {
         Open,
         Close,
@@ -175,17 +197,26 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
     CallputClaims public immutable claims;
     /// Plans the sale of the dollar token for ETH.
     UniswapAdapter public immutable swapper;
+    /// The USD price feeds of ETH and of the dollar token, for the floor of a home's sale.
+    ICallputPriceFeed public immutable ethUsd;
+    ICallputPriceFeed public immutable tokenUsd;
+    uint8 internal immutable tokenDecimals;
 
     /// The route of the dollar token's credit.
     bytes32 public route;
     /// The fee tier of the dollar token's Uniswap V3 pool against ETH.
     uint24 public swapFee;
+    /// The most a home's sale gives up against the feeds' price, in basis points; 10,000 for no floor.
+    uint16 public maxSlippageBps;
+    /// The oldest feed answer the floor accepts, in seconds.
+    uint32 public maxFeedAge;
     /// asset index => its option token; zero for an asset that cannot be traded.
     mapping(uint16 => address) public optionToken;
 
     event RouteSet(bytes32 route);
     event SwapFeeSet(uint24 swapFee);
     event AssetSet(uint16 indexed asset, address optionToken);
+    event HomeFloorSet(uint16 maxSlippageBps, uint32 maxFeedAge);
 
     error UnknownAsset();
     error NotASpread();
@@ -193,6 +224,9 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
     error NotTheAccounts();
     error NotPaid();
     error NotTheToken();
+    error SlippageOverAll();
+    error StaleFeed();
+    error PayoutNotHeld();
 
     constructor(
         ICallputPositionManager positionManager_,
@@ -202,8 +236,19 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
         CallputClaims claims_,
         UniswapAdapter swapper_,
         bytes32 route_,
-        uint24 swapFee_
+        uint24 swapFee_,
+        ICallputPriceFeed ethUsd_,
+        ICallputPriceFeed tokenUsd_,
+        uint16 maxSlippageBps_,
+        uint32 maxFeedAge_
     ) {
+        if (maxSlippageBps_ > 10_000) revert SlippageOverAll();
+        ethUsd = ethUsd_;
+        tokenUsd = tokenUsd_;
+        tokenDecimals = ICallputTokenDecimals(token_).decimals();
+        maxSlippageBps = maxSlippageBps_;
+        maxFeedAge = maxFeedAge_;
+        emit HomeFloorSet(maxSlippageBps_, maxFeedAge_);
         positionManager = positionManager_;
         settleManager = settleManager_;
         controller = controller_;
@@ -226,6 +271,37 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
         if (msg.sender != admin) revert NotAdmin();
         swapFee = swapFee_;
         emit SwapFeeSet(swapFee_);
+    }
+
+    /// @notice Sets the floor of a home's sale: the most it gives up against the feeds' price (10,000 basis
+    /// points: no floor), and the oldest feed answer it accepts.
+    function setHomeFloor(uint16 maxSlippageBps_, uint32 maxFeedAge_) external {
+        if (msg.sender != admin) revert NotAdmin();
+        if (maxSlippageBps_ > 10_000) revert SlippageOverAll();
+        maxSlippageBps = maxSlippageBps_;
+        maxFeedAge = maxFeedAge_;
+        emit HomeFloorSet(maxSlippageBps_, maxFeedAge_);
+    }
+
+    /// @notice The least ETH a home's sale of `amount` of the dollar token accepts by the feeds; zero with no floor.
+    function homeFloor(uint256 amount) public view returns (uint256) {
+        uint256 slippage = maxSlippageBps;
+        if (slippage >= 10_000) return 0;
+        (uint256 eth, uint8 ethDecimals) = _price(ethUsd);
+        (uint256 usd, uint8 usdDecimals) = _price(tokenUsd);
+        uint256 fair = Math.mulDiv(amount * usd * 10 ** ethDecimals, 1e18, eth * 10 ** usdDecimals * 10 ** tokenDecimals);
+        return (fair * (10_000 - slippage)) / 10_000;
+    }
+
+    /// @notice A close's only ETH is Callput's request fee; no other trade here is a close with a charge.
+    function exitCost(address, bytes calldata params) external view returns (uint256) {
+        return abi.decode(params, (Params)).action == Action.Close ? positionManager.executionFee() : 0;
+    }
+
+    function _price(ICallputPriceFeed feed) private view returns (uint256, uint8) {
+        (, int256 answer,, uint256 updatedAt,) = feed.latestRoundData();
+        if (answer <= 0 || updatedAt > block.timestamp || block.timestamp - updatedAt > maxFeedAge) revert StaleFeed();
+        return (uint256(answer), feed.decimals());
     }
 
     /// @notice Sets `asset`'s option token; zero stops trading of the asset.
@@ -308,6 +384,14 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
         return (calls, Route(token, route, false));
     }
 
+    /// The account's credit for the dollar token on `route` with the guard that calls `plan`; zero for a
+    /// caller that keeps none.
+    function _creditOf(address account) private view returns (uint256) {
+        (bool ok, bytes memory data) =
+            msg.sender.staticcall(abi.encodeCall(ICallputGuardCredit.credit, (account, token, route)));
+        return ok && data.length == 32 ? abi.decode(data, (uint256)) : 0;
+    }
+
     /// An option's id: its asset's index (2 bytes), its expiry (5 bytes), its strike (6 bytes).
     function _checkSpread(Params memory p) private pure {
         uint256 long = uint256(p.longId);
@@ -340,6 +424,11 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
             ? positionManager.getOpenPositionRequestPath(p.key)
             : positionManager.getClosePositionRequestPath(p.key);
         if (inETH || path.length != 1 || path[0] != token) revert NotTheToken();
+        // The sale is of what Callput paid: the account still holds it over the dollar token the bot bought
+        // and has not spent (its credit with the guard, which calls this).
+        if (ICallputTokenDecimals(token).balanceOf(account) < _creditOf(account) + amount) revert PayoutNotHeld();
+        uint256 minEthOut = homeFloor(amount);
+        if (p.minEthOut > minEthOut) minEthOut = p.minEthOut;
 
         (Call[] memory sale,) = swapper.plan(
             account,
@@ -356,7 +445,7 @@ contract CallputAdapter is IVenueAdapter, AdminWithdrawable {
                     viaTickSpacing: 0,
                     viaHooks: address(0),
                     amountIn: amount,
-                    minOut: p.minEthOut
+                    minOut: minEthOut
                 })
             )
         );

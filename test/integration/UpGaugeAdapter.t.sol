@@ -104,7 +104,7 @@ contract UpGaugeAdapterFork is Test {
         vm.stopPrank();
 
         position = positions.create(ID);
-        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << 2) | (1 << 3), uint64(block.timestamp + 365 days))));
+        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << 2) | (1 << 3), uint64(block.timestamp + 365 days), type(uint256).max)));
         deal(USDG, address(position), 10_000 * E6);
         vm.deal(address(position), 0.002 ether);
     }
@@ -276,6 +276,34 @@ contract UpGaugeAdapterFork is Test {
         (bool ok, bytes memory reason) = _one(SpinPosition.Kind.Harvest, UpGaugeVenue.Action.Harvest, "");
         assertFalse(ok);
         assertEq(bytes4(reason), WethUsdgVenue.PriceOff.selector);
+    }
+
+    function test_aMovedUpPriceStopsNoExit_theUpStaysInThePositionUnsold() public forked {
+        _enterAndStake(10_000 * E6);
+        _warp(1 days);
+        PoolPusher pusher = new PoolPusher();
+        deal(UP, address(pusher), 2_000_000e18);
+        pusher.push(UP_POOL, UP_POOL.token0() == UP, 2_000_000e18);
+        uint256 snapshot = vm.snapshotState();
+
+        // The holder's partial withdrawal goes through ...
+        _asHolder(abi.encodeCall(SpinPosition.withdraw, (address(upv), 0.5e18, bytes(""))));
+        assertGt(IERC20(USDG).balanceOf(account), 4_900 * E6, "half the USDG to the account");
+        assertEq(IERC20(UP).balanceOf(address(upv)), 0, "the adapter holds nothing");
+
+        // ... and so does the operator's exit: the emissions it could not sell stay the position's.
+        vm.revertToState(snapshot);
+        (bool ok, bytes memory reason) = _one(SpinPosition.Kind.Manage, UpGaugeVenue.Action.Out, "");
+        if (!ok) emit log_bytes(reason);
+        assertTrue(ok, "out");
+        assertEq(position.venue(), address(0));
+        assertGt(IERC20(USDG).balanceOf(address(position)), 9_900 * E6, "the USDG is back");
+        uint256 unsold = IERC20(UP).balanceOf(address(position));
+        assertGt(unsold, 0, "the UP is in the position, unsold");
+        assertEq(IERC20(UP).balanceOf(address(upv)), 0, "the adapter holds nothing");
+        // Idle, the holder takes any token to the account.
+        _asHolder(abi.encodeCall(position.withdrawToken, (UP, unsold)));
+        assertEq(IERC20(UP).balanceOf(account), unsold);
     }
 
     /// Regression: UP sent to a staked position (here 100,000, about $26k) made

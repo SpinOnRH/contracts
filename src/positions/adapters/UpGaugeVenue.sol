@@ -406,9 +406,9 @@ abstract contract UpGaugeVenue is IPositionAdapter, WethUsdgVenue {
         if (otherHeld > 0) IERC20(other).transferFrom(position, address(this), otherHeld);
         if (rewards > 0) {
             IERC20(up).transferFrom(position, address(this), rewards);
-            if (!inKind) _sellUp(rewards);
-            // A sale that fails its check (or a pool with no average yet) leaves the UP here, unsold.
-            else if (fresh) try this.sellUpHere(rewards) {} catch {}
+            // A sale that fails its check (or a pool with no average yet) leaves the UP here, unsold: it goes
+            // back to the position with the rest.
+            if (fresh) try this.sellUpHere(rewards) {} catch {}
         }
         if (sellOther) {
             uint256 otherOut = IERC20(other).balanceOf(address(this));

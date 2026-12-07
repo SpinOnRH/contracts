@@ -12,7 +12,7 @@ interface IERC20Approval {
 }
 
 /**
- * @title PerpsAdapter
+ * @title HyperliquidAdapter
  * @notice Moves a Spinner's dollar token between its token-bound account and its perps account
  * on HyperEVM (SpinPerpsAccount), through Across.
  *
@@ -35,7 +35,7 @@ interface IERC20Approval {
  * The admin sets the route and the bounds, and can withdraw any ETH or ERC-20 tokens sent to this
  * contract, to the treasury it sets only.
  */
-contract PerpsAdapter is IVenueAdapter, AdminWithdrawable {
+contract HyperliquidAdapter is IVenueAdapter, AdminWithdrawable {
     struct Params {
         bool home;
         uint256 amount;
@@ -55,6 +55,8 @@ contract PerpsAdapter is IVenueAdapter, AdminWithdrawable {
     address public immutable perpsToken;
     address public immutable perpsFactory;
     address public immutable perpsImplementation;
+    /// The Spinner collection the perps accounts were made for: only its accounts trade here.
+    address public immutable collection;
 
     /// The route of the dollar token's credit.
     bytes32 public route;
@@ -72,6 +74,7 @@ contract PerpsAdapter is IVenueAdapter, AdminWithdrawable {
     error OutputOverInput();
     error UnderMinimum();
     error NothingOwed();
+    error NotThisCollection();
 
     constructor(
         address spokePool_,
@@ -81,8 +84,10 @@ contract PerpsAdapter is IVenueAdapter, AdminWithdrawable {
         address perpsToken_,
         address perpsFactory_,
         address perpsImplementation_,
-        bytes32 route_
+        bytes32 route_,
+        address collection_
     ) {
+        collection = collection_;
         spokePool = spokePool_;
         token = token_;
         inbox = inbox_;
@@ -121,7 +126,8 @@ contract PerpsAdapter is IVenueAdapter, AdminWithdrawable {
     {
         Params memory p = abi.decode(params, (Params));
         route_ = Route(token, route, false);
-        (,, uint256 tokenId) = IERC6551AccountToken(account).token();
+        (, address tokenContract, uint256 tokenId) = IERC6551AccountToken(account).token();
+        if (tokenContract != collection) revert NotThisCollection();
         if (p.home) {
             if (inbox.owed(tokenId) == 0) revert NothingOwed();
             calls = new Call[](1);

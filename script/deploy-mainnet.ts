@@ -12,7 +12,8 @@
  *   npm run deploy:mainnet -- --send --remove-replaced   # after the worker and app use replaced adapters' successors
  *
  * Safe to run again: whatever the file lists and has code is kept, and a setting already in place
- * is not sent again (a run that stopped half-way picks up where it stopped). The deployer is the
+ * is not sent again (a run that stopped half-way picks up where it stopped). The collection's
+ * mint, whitelist and activation settings are sent only while it has no mints. The deployer is the
  * admin (owner) of everything it deploys; each address below is an initial value that the admin
  * can change later.
  *
@@ -320,9 +321,13 @@ if (same(await read(spinners, S.abi, "getTransferValidator"), VALIDATOR)) {
 const open =
   (await read(spinners, S.abi, "mintOpen")) ||
   (await read(spinners, S.abi, "whitelistMintOpen"));
-if (open)
+// The collection's first settings are sent to a collection with no mints only. One that has mints
+// is live: its owner sets its price, limits, whitelist and activation, and a later run of this
+// script changes none of them.
+const minted = (await read(spinners, S.abi, "totalMinted")) as bigint;
+if (open || minted !== 0n)
   console.log(
-    "  a mint is open: the beta's mint settings are left as they are",
+    `  ${open ? "a mint is open" : `${minted} Spinners are minted`}: the collection's mint, whitelist and activation settings are left as they are`,
   );
 else {
   if (
@@ -344,20 +349,20 @@ else {
       [whitelistSupply],
       "Spinners",
     );
+  if (!same(await read(spinners, S.abi, "whitelistSigner"), whitelistSigner))
+    await call(
+      spinners,
+      S.abi,
+      "setWhitelistSigner",
+      [whitelistSigner],
+      "Spinners",
+    );
+  if (
+    !same(await read(spinners, S.abi, "activationToken"), ZERO) ||
+    (await read(spinners, S.abi, "activationFee")) !== 0n
+  )
+    await call(spinners, S.abi, "setActivation", [ZERO, 0n, 0], "Spinners");
 }
-if (!same(await read(spinners, S.abi, "whitelistSigner"), whitelistSigner))
-  await call(
-    spinners,
-    S.abi,
-    "setWhitelistSigner",
-    [whitelistSigner],
-    "Spinners",
-  );
-if (
-  !same(await read(spinners, S.abi, "activationToken"), ZERO) ||
-  (await read(spinners, S.abi, "activationFee")) !== 0n
-)
-  await call(spinners, S.abi, "setActivation", [ZERO, 0n, 0], "Spinners");
 if (!deployment.devMinted && devMint > 0n) {
   if ((await read(spinners, S.abi, "totalMinted")) !== 0n)
     throw new Error(

@@ -6,7 +6,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SpinBotGuard, IERC6551Registry} from "../../src/bots/SpinBotGuard.sol";
 import {IVenueAdapter} from "../../src/bots/IVenueAdapter.sol";
-import {PerpsAdapter} from "../../src/bots/adapters/PerpsAdapter.sol";
+import {HyperliquidAdapter} from "../../src/bots/adapters/HyperliquidAdapter.sol";
 import {SpinPerpsAccount, ICoreDepositWallet, ISpokePool} from "../../src/perps/SpinPerpsAccount.sol";
 import {SpinPerpsFactory} from "../../src/perps/SpinPerpsFactory.sol";
 import {SpinPerpsInbox, IERC6551RegistryAccount} from "../../src/perps/SpinPerpsInbox.sol";
@@ -222,7 +222,7 @@ contract SpinPerpsTest is Test {
     SpinPerpsFactory factory;
     SpinPerpsAccount perps;
     SpinPerpsInbox inbox;
-    PerpsAdapter adapter;
+    HyperliquidAdapter adapter;
     SpinBotGuard guard;
     DollarShop shop;
     SpinnerAccountMock account;
@@ -255,8 +255,8 @@ contract SpinPerpsTest is Test {
         factory.setTreasury(treasury);
         factory.setOperator(operator, true);
         factory.setBuilder(builder, 100);
-        adapter = new PerpsAdapter(
-            address(spoke), address(usdg), inbox, 999, address(usdc), address(factory), factory.implementation(), ROUTE
+        adapter = new HyperliquidAdapter(
+            address(spoke), address(usdg), inbox, 999, address(usdc), address(factory), factory.implementation(), ROUTE, address(spinners)
         );
         vm.stopPrank();
         perps = SpinPerpsAccount(factory.create(TOKEN_ID));
@@ -285,12 +285,12 @@ contract SpinPerpsTest is Test {
 
     function _out(uint256 amount, uint256 outputAmount) internal pure returns (bytes memory) {
         return abi.encode(
-            PerpsAdapter.Params(false, amount, outputAmount, address(7), uint32(T0), uint32(T0 + 1 hours), 3)
+            HyperliquidAdapter.Params(false, amount, outputAmount, address(7), uint32(T0), uint32(T0 + 1 hours), 3)
         );
     }
 
     function _home() internal pure returns (bytes memory) {
-        return abi.encode(PerpsAdapter.Params(true, 0, 0, address(0), 0, 0, 0));
+        return abi.encode(HyperliquidAdapter.Params(true, 0, 0, address(0), 0, 0, 0));
     }
 
     // ── The factory ─────────────────────────────────────────────────────
@@ -745,17 +745,17 @@ contract SpinPerpsTest is Test {
 
     function test_adapter_bounds_the_relay_fee_and_fixes_the_recipient_and_the_route() public {
         bytes memory tooLittle = _out(1_000e6, 989_899_999);
-        vm.expectRevert(PerpsAdapter.RelayFeeTooHigh.selector);
+        vm.expectRevert(HyperliquidAdapter.RelayFeeTooHigh.selector);
         adapter.plan(address(account), tooLittle);
         bytes memory tooMuch = _out(1_000e6, 1_000e6 + 1);
-        vm.expectRevert(PerpsAdapter.OutputOverInput.selector);
+        vm.expectRevert(HyperliquidAdapter.OutputOverInput.selector);
         adapter.plan(address(account), tooMuch);
         // No small parts, and no transfer of nothing.
         bytes memory small = _out(505_050, 0);
-        vm.expectRevert(PerpsAdapter.UnderMinimum.selector);
+        vm.expectRevert(HyperliquidAdapter.UnderMinimum.selector);
         adapter.plan(address(account), small);
         bytes memory nothing = _out(0, 0);
-        vm.expectRevert(PerpsAdapter.UnderMinimum.selector);
+        vm.expectRevert(HyperliquidAdapter.UnderMinimum.selector);
         adapter.plan(address(account), nothing);
 
         (IVenueAdapter.Call[] memory calls, IVenueAdapter.Route memory route) =
@@ -796,33 +796,43 @@ contract SpinPerpsTest is Test {
         vm.expectRevert();
         adapter.setRoute(bytes32(uint256(1)));
         vm.startPrank(admin);
-        vm.expectRevert(PerpsAdapter.RelayFeeOverAll.selector);
+        vm.expectRevert(HyperliquidAdapter.RelayFeeOverAll.selector);
         adapter.setRelayFee(10_001, 0, 0);
         adapter.setRelayFee(10, 100_000, 50e6);
         adapter.setRoute(bytes32(uint256(1)));
         vm.stopPrank();
         bytes memory nowTooLittle = _out(1_000e6, 998_899_999);
-        vm.expectRevert(PerpsAdapter.RelayFeeTooHigh.selector);
+        vm.expectRevert(HyperliquidAdapter.RelayFeeTooHigh.selector);
         adapter.plan(address(account), nowTooLittle);
         bytes memory nowSmall = _out(50e6 - 1, 49e6);
-        vm.expectRevert(PerpsAdapter.UnderMinimum.selector);
+        vm.expectRevert(HyperliquidAdapter.UnderMinimum.selector);
         adapter.plan(address(account), nowSmall);
         (, route) = adapter.plan(address(account), _out(1_000e6, 998_900_000));
         assertEq(route.id, bytes32(uint256(1)));
+    }
+
+    function test_only_accounts_of_the_adapters_collection_trade_through_it() public {
+        assertEq(adapter.collection(), address(spinners));
+        // The account of the same token id in another collection: its money would reach the first collection's perps account.
+        SpinnerAccountMock other = new SpinnerAccountMock(makeAddr("another collection"), TOKEN_ID);
+        vm.expectRevert(HyperliquidAdapter.NotThisCollection.selector);
+        adapter.plan(address(other), _out(1_000e6, 998_900_000));
+        vm.expectRevert(HyperliquidAdapter.NotThisCollection.selector);
+        adapter.plan(address(other), _home());
     }
 
     function test_a_claim_of_nothing_is_no_trade() public {
         // With nothing owed, the trade reverts: it cannot be repeated for its gas refund.
         bytes memory home = _home();
         vm.prank(operator);
-        vm.expectRevert(PerpsAdapter.NothingOwed.selector);
+        vm.expectRevert(HyperliquidAdapter.NothingOwed.selector);
         guard.trade(address(account), adapter, home);
 
         // A fill of nothing changes nothing, and still no claim.
         spoke.fill(address(inbox), usdg, 0, abi.encode(TOKEN_ID));
         assertEq(inbox.totalOwed(), 0);
         vm.prank(operator);
-        vm.expectRevert(PerpsAdapter.NothingOwed.selector);
+        vm.expectRevert(HyperliquidAdapter.NothingOwed.selector);
         guard.trade(address(account), adapter, home);
     }
 

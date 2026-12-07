@@ -490,10 +490,18 @@ contract LaunchpadsFork is Test {
         IAccountExecute(account).execute(address(router), 0, abi.encodeCall(ITorchFeeRouter.setPayoutWallet, (token, holder)), 0);
         vm.stopPrank();
 
-        // Anyone can claim; the fees (here the creator's share in kind) go to the Spinner, 0.5% to the treasury.
+        // Anyone can claim: the fees (here the creator's share in kind) come into the vault. The holder's call
+        // pays them on to the Spinner, 0.5% to the treasury.
         uint256 before = IERC20(token).balanceOf(account);
         vm.prank(makeAddr("anyone"));
         vault.claimTorchTokens(token);
+        assertEq(IERC20(token).balanceOf(account), before, "another caller's claim does not move the Spinner's balance");
+        assertGt(IERC20(token).balanceOf(address(vault)), 0, "it waits in the vault");
+        vm.prank(makeAddr("anyone"));
+        vm.expectRevert(SpinnerCreatorVault.NotAccountOrOwner.selector);
+        vault.pay(token);
+        vm.prank(holder);
+        vault.pay(token);
         uint256 toAccount = IERC20(token).balanceOf(account) - before;
         uint256 toTreasury = IERC20(token).balanceOf(treasury);
         assertGt(toAccount, 0, "the creator's fees reached the Spinner");
@@ -531,6 +539,7 @@ contract LaunchpadsFork is Test {
         vm.stopPrank();
         SpinnerCreatorVault vault = SpinnerCreatorVault(payable(vaults.deploy(account)));
         vault.sweepPons(token);
+        vm.prank(holder);
         vault.claimPons();
         uint256 collected = address(splitter).balance;
         assertGt(collected, tradingFee, "the creator fee share reached the splitter");
@@ -568,12 +577,17 @@ contract LaunchpadsFork is Test {
         uint256 owed = IPonsCreatorEscrow(PONS.feeEscrow()).balanceOf(vault);
         assertGt(owed, 0, "creator fees owed to the vault");
 
-        // Anyone deploys the vault and claims: 0.5% to the treasury, the rest to the Spinner's account.
+        // Anyone deploys the vault and claims, and the fees wait in it. The holder's call pays on: 0.5% to the
+        // treasury, the rest to the Spinner's account.
         uint256 accountBefore = account.balance;
         uint256 treasuryBefore = treasury.balance;
         vm.startPrank(makeAddr("anyone"));
         SpinnerCreatorVault(payable(vault)).claimPons();
         vm.stopPrank();
+        assertEq(vault.balance, owed, "claimed into the vault");
+        assertEq(account.balance, accountBefore, "the Spinner's balance did not move");
+        vm.prank(holder);
+        SpinnerCreatorVault(payable(vault)).claimPons();
         assertEq(treasury.balance - treasuryBefore, owed * 50 / 10_000);
         assertEq(account.balance - accountBefore, owed - owed * 50 / 10_000);
         assertEq(vault.balance, 0);
@@ -604,6 +618,7 @@ contract LaunchpadsFork is Test {
         vault.sweepPons(token); // a sweep Pons leaves to its operator does not revert
         uint256 owed = IPonsCreatorEscrow(PONS.feeEscrow()).balanceOf(address(vault));
         uint256 before = account.balance;
+        vm.prank(holder);
         vault.claimPons();
         assertEq(account.balance - before, owed - owed * 50 / 10_000, "whatever it was owed reached the Spinner, less 0.5%");
     }

@@ -50,7 +50,8 @@ const SENDERS = (mainFile as unknown as { operators: Address[] }).operators;
 const UNISWAP = mainFile.contracts.UniswapAdapter!;
 const INBOX = perpsFile.SpinPerpsInbox!;
 const FACTORY = perpsFile.SpinPerpsFactory!;
-const ADAPTER = perpsFile.PerpsAdapter!;
+// The adapter was named PerpsAdapter until its second version.
+const ADAPTER = (perpsFile.HyperliquidAdapter ?? perpsFile.PerpsAdapter)!;
 const ROUTE = perpsFile.route!;
 const abi = (file: string) => (JSON.parse(readFileSync(join(ROOT, "out", `${file}.sol`, `${file}.json`), "utf8")) as { abi: Abi }).abi;
 const ABI = { guard: abi("SpinBotGuard"), factory: abi("SpinPerpsFactory"), account: abi("SpinPerpsAccount"), inbox: abi("SpinPerpsInbox") };

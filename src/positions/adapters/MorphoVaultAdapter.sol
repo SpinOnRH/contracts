@@ -7,7 +7,9 @@ import {AdminWithdrawable} from "../../utils/Withdrawable.sol";
 interface IERC4626Vault {
     function asset() external view returns (address);
     function balanceOf(address account) external view returns (uint256);
+    function convertToAssets(uint256 shares) external view returns (uint256);
     function previewRedeem(uint256 shares) external view returns (uint256);
+    function previewDeposit(uint256 assets) external view returns (uint256);
     function deposit(uint256 assets, address receiver) external returns (uint256);
     function withdraw(uint256 assets, address receiver, address owner) external returns (uint256);
     function redeem(uint256 shares, address receiver, address owner) external returns (uint256);
@@ -26,10 +28,12 @@ interface IDeployed {
  * @notice One ERC-4626 vault (a Morpho vault) as a SpinPosition venue.
  *
  * `params` = abi.encode(Action action, uint256 amount):
- * - `In`: deposits `amount` of the vault's asset.
- * - `Out`: redeems every share the position holds (`amount` unused).
- * - `Harvest`: withdraws the interest only: what the position's shares would
- *   redeem for, less the position's `deployed` (`amount` unused).
+ * - `In`: deposits `amount` of the vault's asset; an amount that would mint no
+ *   shares is refused.
+ * - `Out`: redeems every share the position holds (`amount` unused); with no
+ *   shares it plans no call.
+ * - `Harvest`: withdraws the interest only: what the position's shares are
+ *   worth (`convertToAssets`), less the position's `deployed` (`amount` unused).
  * A harvest job may only plan `Harvest`, and `Harvest` only a harvest job.
  * `exitPlan` redeems the fraction of the position's shares (`params` unused).
  *
@@ -58,18 +62,20 @@ contract MorphoVaultAdapter is IPositionAdapter, AdminWithdrawable {
         (Action action, uint256 amount) = abi.decode(params, (Action, uint256));
         if (harvest != (action == Action.Harvest)) revert WrongKind();
         if (action == Action.In) {
-            if (amount == 0) revert NothingToDo();
+            // A deposit that would mint no shares is refused: the position would be in the venue with nothing in it.
+            if (amount == 0 || vault.previewDeposit(amount) == 0) revert NothingToDo();
             calls = new Call[](3);
             calls[0] = Call(asset, 0, abi.encodeCall(IApprove.approve, (address(vault), amount)));
             calls[1] = Call(address(vault), 0, abi.encodeCall(IERC4626Vault.deposit, (amount, position)));
             calls[2] = Call(asset, 0, abi.encodeCall(IApprove.approve, (address(vault), 0)));
         } else if (action == Action.Out) {
             uint256 shares = vault.balanceOf(position);
-            if (shares == 0) revert NothingToDo();
+            // No shares left: no call, and the position settles as out of the venue.
+            if (shares == 0) return calls;
             calls = new Call[](1);
             calls[0] = Call(address(vault), 0, abi.encodeCall(IERC4626Vault.redeem, (shares, position, position)));
         } else {
-            uint256 value = vault.previewRedeem(vault.balanceOf(position));
+            uint256 value = vault.convertToAssets(vault.balanceOf(position));
             uint256 cost = IDeployed(position).deployed();
             if (value <= cost) revert NothingToDo();
             calls = new Call[](1);
@@ -78,8 +84,10 @@ contract MorphoVaultAdapter is IPositionAdapter, AdminWithdrawable {
     }
 
     function exitPlan(address position, uint256 fraction, bytes calldata) external view returns (Call[] memory calls) {
-        uint256 shares = vault.balanceOf(position);
-        if (fraction < 1e18) shares = (shares * fraction) / 1e18;
+        uint256 held = vault.balanceOf(position);
+        // No shares left: no call, and the position settles as out of the venue.
+        if (held == 0) return calls;
+        uint256 shares = fraction < 1e18 ? (held * fraction) / 1e18 : held;
         if (shares == 0) revert NothingToDo();
         calls = new Call[](1);
         calls[0] = Call(address(vault), 0, abi.encodeCall(IERC4626Vault.redeem, (shares, position, position)));

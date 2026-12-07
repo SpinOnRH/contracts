@@ -85,6 +85,7 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
 
     /// Universal Router commands.
     uint8 private constant V3_SWAP_EXACT_IN = 0x00;
+    uint8 private constant SWEEP = 0x04;
     uint8 private constant WRAP_ETH = 0x0b;
     uint8 private constant UNWRAP_WETH = 0x0c;
     uint8 private constant V4_SWAP = 0x10;
@@ -163,7 +164,7 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
 
     function plan(address account, bytes calldata params) external view returns (Call[] memory calls, Route memory route) {
         Params memory p = abi.decode(params, (Params));
-        bytes memory swap = p.v4 ? _v4(p) : _v3(account, p);
+        bytes memory swap = p.v4 ? _v4(account, p) : _v3(account, p);
         route = _isPonsPool(p)
             ? Route(p.token, Routes.PONS, true)
             : Route(p.token, Routes.uniswap(p.v4, p.fee, p.tickSpacing, p.hooks, p.via, p.viaFee, p.viaTickSpacing, p.viaHooks), false);
@@ -185,16 +186,19 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
     }
 
     function _v3(address account, Params memory p) private view returns (bytes memory) {
-        bytes memory commands = new bytes(2);
-        bytes[] memory inputs = new bytes[](2);
+        bytes memory commands = new bytes(p.buy ? 3 : 2);
+        bytes[] memory inputs = new bytes[](p.buy ? 3 : 2);
         if (p.buy) {
             bytes memory path = p.via == address(0)
                 ? abi.encodePacked(weth, p.fee, p.token)
                 : abi.encodePacked(weth, p.viaFee, p.via, p.fee, p.token);
             commands[0] = bytes1(WRAP_ETH);
             commands[1] = bytes1(V3_SWAP_EXACT_IN);
+            // What the pools did not take goes back to the account as ETH.
+            commands[2] = bytes1(UNWRAP_WETH);
             inputs[0] = abi.encode(ADDRESS_THIS, p.amountIn);
             inputs[1] = abi.encode(account, p.amountIn, p.minOut, path, false, new uint256[](0));
+            inputs[2] = abi.encode(account, uint256(0));
         } else {
             bytes memory path = p.via == address(0)
                 ? abi.encodePacked(p.token, p.fee, weth)
@@ -207,7 +211,7 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
         return abi.encodeCall(IUniversalRouter.execute, (commands, inputs, block.timestamp));
     }
 
-    function _v4(Params memory p) private view returns (bytes memory) {
+    function _v4(address account, Params memory p) private view returns (bytes memory) {
         _checkHook(p.hooks);
         if (p.via != address(0)) _checkHook(p.viaHooks);
         address tokenIn = p.buy ? address(0) : p.token;
@@ -229,9 +233,12 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
             abi.encode(ExactInputParams(tokenIn, path, new uint256[](0), _uint128(p.amountIn), _uint128(p.minOut)));
         actionParams[1] = abi.encode(tokenIn, p.amountIn);
         actionParams[2] = abi.encode(tokenOut, p.minOut);
-        bytes[] memory inputs = new bytes[](1);
+        bytes[] memory inputs = new bytes[](p.buy ? 2 : 1);
         inputs[0] = abi.encode(abi.encodePacked(SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL), actionParams);
-        return abi.encodeCall(IUniversalRouter.execute, (abi.encodePacked(V4_SWAP), inputs, block.timestamp));
+        if (!p.buy) return abi.encodeCall(IUniversalRouter.execute, (abi.encodePacked(V4_SWAP), inputs, block.timestamp));
+        // A buy: the ETH the pools did not take goes back to the account.
+        inputs[1] = abi.encode(address(0), account, uint256(0));
+        return abi.encodeCall(IUniversalRouter.execute, (abi.encodePacked(V4_SWAP, SWEEP), inputs, block.timestamp));
     }
 
     /// Whether the path is a graduated Pons token's own pool against native ETH.

@@ -3,16 +3,37 @@ pragma solidity ^0.8.24;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {SpinBotGuard} from "../../src/bots/SpinBotGuard.sol";
+import {SpinBotGuardV2, IGuardState} from "../../src/bots/SpinBotGuardV2.sol";
+import {AdminWithdrawable} from "../../src/utils/Withdrawable.sol";
 import {IVenueAdapter} from "../../src/bots/IVenueAdapter.sol";
 import {Routes} from "../../src/bots/Routes.sol";
 import {UniswapAdapter} from "../../src/bots/adapters/UniswapAdapter.sol";
 import {
     CallputAdapter,
     ICallputPositionManager,
-    ICallputSettleManager
+    ICallputSettleManager,
+    ICallputPriceFeed
 } from "../../src/bots/adapters/CallputAdapter.sol";
 import {CallputClaims} from "../../src/bots/adapters/CallputClaims.sol";
 import {IERC20} from "../../src/interfaces/IERC20.sol";
+
+interface ICallputTestRouter {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256);
+}
+
+interface ICallputTestAccount {
+    function setPermissions(address[] calldata callers, bool[] calldata permissions) external;
+}
 
 interface IOptionBalances {
     function balanceOfBatch(address[] calldata accounts, uint256[] calldata ids)
@@ -57,6 +78,11 @@ contract CallputFork is Test {
     bytes32 constant CALL_62K = 0x0001006b12730000000000f23000000000000000000000000000000000000000;
     /// Some blocks after the keeper paid the close (the close was asked in block 124,876,110).
     uint256 constant PINNED_BLOCK = 124_876_500;
+    /// Chainlink's ETH / USD and USDG / USD feeds on Robinhood Chain.
+    ICallputPriceFeed constant ETH_USD = ICallputPriceFeed(0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9);
+    ICallputPriceFeed constant USDG_USD = ICallputPriceFeed(0x61B7e5650328764B076A108EFF5fa7282a1B9aD2);
+    address constant SWAP_ROUTER = 0xCaf681a66D020601342297493863E78C959E5cb2;
+    address constant WETH = 0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73;
 
     bytes32 constant REQUEST_KEY = keccak256("GenerateRequestKey(address,bytes32,bool)");
 
@@ -75,7 +101,7 @@ contract CallputFork is Test {
 
         route = Routes.uniswap(false, USDG_FEE, 0, address(0), address(0), 0, 0, address(0));
         claims = new CallputClaims();
-        adapter = new CallputAdapter(POSITIONS, SETTLE, CONTROLLER, address(USDG), claims, UNISWAP, route, USDG_FEE);
+        adapter = new CallputAdapter(POSITIONS, SETTLE, CONTROLLER, address(USDG), claims, UNISWAP, route, USDG_FEE, ETH_USD, USDG_USD, 200, 25 hours);
         adapter.setAsset(BTC, BTC_OPTIONS);
 
         address admin = GUARD.admin();
@@ -508,9 +534,188 @@ contract CallputFork is Test {
         adapter.plan(ACCOUNT, abi.encode(p));
     }
 
+    // ── Home: the floor, and what it sells ──────────────────────────────
+
+    /// The position manager's answers for `key`, as it gives them for a cancelled open that gave back `amount`.
+    function _cancelledOpen(bytes32 key, uint256 amount) internal returns (CallputAdapter.Params memory p) {
+        vm.mockCall(
+            address(POSITIONS),
+            abi.encodeCall(ICallputPositionManager.openPositionRequests, (key)),
+            abi.encode(ACCOUNT, BTC, uint40(0), uint256(0), uint256(1), amount, uint256(0), false, uint40(0), uint8(1), uint256(0), uint256(0), uint40(0))
+        );
+        vm.mockCall(address(POSITIONS), abi.encodeCall(ICallputPositionManager.getOpenPositionRequestPath, (key)), abi.encode(_path()));
+        p.action = CallputAdapter.Action.Home;
+        p.key = key;
+        p.open = true;
+        p.minEthOut = 1;
+    }
+
+    /// Someone buys WETH with `usdg` in the dollar token's pool: the dollar token is worth less ETH there.
+    function _pushThePool(uint256 usdg) internal {
+        address pusher = makeAddr("pusher");
+        deal(address(USDG), pusher, usdg);
+        vm.startPrank(pusher);
+        USDG.approve(SWAP_ROUTER, usdg);
+        ICallputTestRouter(SWAP_ROUTER).exactInputSingle(
+            ICallputTestRouter.ExactInputSingleParams(address(USDG), WETH, USDG_FEE, pusher, usdg, 0, 0)
+        );
+        vm.stopPrank();
+    }
+
+    function test_fork_home_sells_for_no_less_than_the_feeds_price_whatever_the_operator_asks() public {
+        if (!forked) return;
+        CallputAdapter.Params memory p = _cancelledOpen(keccak256("a cancelled open"), 200e6);
+        deal(address(USDG), ACCOUNT, USDG.balanceOf(ACCOUNT) + 200e6);
+        uint256 floor = adapter.homeFloor(200e6);
+        assertGt(floor, 0);
+        emit log_named_uint("the floor for 200 USDG (wei)", floor);
+
+        // At the market's own price the sale passes the floor.
+        uint256 snapshot = vm.snapshotState();
+        int256 fair = _trade(p);
+        assertGe(uint256(fair), floor);
+        vm.revertToState(snapshot);
+
+        // The pool is pushed, and the operator asks for at least 1 wei: the sale is refused.
+        _pushThePool(400_000e6);
+        vm.prank(operator);
+        vm.expectRevert();
+        GUARD.trade(ACCOUNT, adapter, abi.encode(p));
+
+        // What it would have paid, with the floor off (the admin's switch): less than the floor.
+        adapter.setHomeFloor(10_000, 0);
+        assertEq(adapter.homeFloor(200e6), 0);
+        int256 pushed = _trade(p);
+        assertLt(uint256(pushed), floor, "the floor is what refused it");
+        emit log_named_uint("at the market's price (wei)", uint256(fair));
+        emit log_named_uint("in the pushed pool (wei)", uint256(pushed));
+    }
+
+    function test_fork_an_operators_higher_minimum_still_holds() public {
+        if (!forked) return;
+        CallputAdapter.Params memory p = _cancelledOpen(keccak256("a cancelled open"), 200e6);
+        deal(address(USDG), ACCOUNT, USDG.balanceOf(ACCOUNT) + 200e6);
+        p.minEthOut = adapter.homeFloor(200e6) * 2;
+        vm.prank(operator);
+        vm.expectRevert();
+        GUARD.trade(ACCOUNT, adapter, abi.encode(p));
+    }
+
+    function test_fork_an_old_feed_answer_stops_the_sale_until_the_admin_says_otherwise() public {
+        if (!forked) return;
+        CallputAdapter.Params memory p = _cancelledOpen(keccak256("a cancelled open"), 2e6);
+        vm.warp(block.timestamp + 26 hours);
+        vm.expectRevert(CallputAdapter.StaleFeed.selector);
+        adapter.plan(ACCOUNT, abi.encode(p));
+        vm.expectRevert(CallputAdapter.StaleFeed.selector);
+        adapter.homeFloor(2e6);
+        // A longer age, or no floor: the admin's to set.
+        adapter.setHomeFloor(200, 30 days);
+        adapter.plan(ACCOUNT, abi.encode(p));
+        vm.warp(block.timestamp + 60 days);
+        vm.expectRevert(CallputAdapter.StaleFeed.selector);
+        adapter.plan(ACCOUNT, abi.encode(p));
+        adapter.setHomeFloor(10_000, 0);
+        adapter.plan(ACCOUNT, abi.encode(p));
+    }
+
+    function test_only_the_admin_sets_the_floor_up_to_the_whole() public {
+        if (!forked) return;
+        vm.prank(operator);
+        vm.expectRevert(AdminWithdrawable.NotAdmin.selector);
+        adapter.setHomeFloor(1, 1);
+        vm.expectRevert(CallputAdapter.SlippageOverAll.selector);
+        adapter.setHomeFloor(10_001, 1);
+        adapter.setHomeFloor(0, type(uint32).max);
+        assertEq(adapter.maxSlippageBps(), 0);
+        assertEq(adapter.maxFeedAge(), type(uint32).max);
+        adapter.setHomeFloor(10_000, 0);
+    }
+
+    function test_fork_home_sells_only_a_payout_the_account_still_holds() public {
+        if (!forked) return;
+        CallputAdapter.Params memory p = _cancelledOpen(keccak256("a cancelled open"), 2e6);
+        // The account holds the dollar token the bot bought and no more: the holder moved the payout out.
+        uint256 credit = GUARD.credit(ACCOUNT, address(USDG), route);
+        deal(address(USDG), ACCOUNT, credit + 2e6 - 1);
+        vm.prank(operator);
+        vm.expectRevert(CallputAdapter.PayoutNotHeld.selector);
+        GUARD.trade(ACCOUNT, adapter, abi.encode(p));
+        assertEq(USDG.balanceOf(ACCOUNT), credit + 2e6 - 1, "none of the bot's dollar token was sold in its place");
+        assertFalse(claims.marked(ACCOUNT, adapter.claimId(p.key, true)), "and the request is not used up");
+        // With the payout in the account, it is sold, and the credit is as it was.
+        deal(address(USDG), ACCOUNT, credit + 2e6);
+        _trade(p);
+        assertEq(USDG.balanceOf(ACCOUNT), credit);
+        assertEq(GUARD.credit(ACCOUNT, address(USDG), route), credit);
+    }
+
+    // ── A close's own charge ────────────────────────────────────────────
+
+    function test_fork_only_a_close_names_a_charge_and_it_is_callputs_request_fee() public {
+        if (!forked) return;
+        CallputAdapter.Params memory p = _params();
+        p.asset = BTC;
+        p.optionTokenId = OPTION;
+        p.action = CallputAdapter.Action.Close;
+        assertEq(adapter.exitCost(ACCOUNT, abi.encode(p)), POSITIONS.executionFee());
+        assertGt(POSITIONS.executionFee(), 0);
+        p.action = CallputAdapter.Action.Open;
+        assertEq(adapter.exitCost(ACCOUNT, abi.encode(p)), 0);
+        p.action = CallputAdapter.Action.Settle;
+        assertEq(adapter.exitCost(ACCOUNT, abi.encode(p)), 0);
+        p.action = CallputAdapter.Action.Home;
+        assertEq(adapter.exitCost(ACCOUNT, abi.encode(p)), 0);
+    }
+
+    function test_fork_with_zero_limits_the_bot_still_closes_through_the_new_guard_and_the_deployed_one_does_not() public {
+        if (!forked) return;
+        CallputAdapter.Params memory p = _params();
+        p.action = CallputAdapter.Action.Close;
+        p.asset = BTC;
+        p.optionTokenId = OPTION;
+        p.size = 100_000;
+        p.minAmountOut = 1;
+        address holder = IOwned(ACCOUNT).owner();
+        vm.prank(holder);
+        GUARD.configure(ACCOUNT, SpinBotGuard.Limits(0, 0, uint64(block.timestamp + 1 days)));
+        vm.prank(operator);
+        vm.expectRevert(SpinBotGuard.NotEnabled.selector);
+        GUARD.trade(ACCOUNT, adapter, abi.encode(p));
+
+        // The new guard, with the deployed one before it: the holder moves, the limits (zero) come with the account.
+        SpinBotGuardV2 next = new SpinBotGuardV2(
+            GUARD.registry(), GUARD.accountImplementation(), GUARD.collection(), address(this), GUARD.treasury(), GUARD.feeBps(), 1 gwei, 0.001 ether, 85_000, 80_000, IGuardState(address(GUARD))
+        );
+        next.setOperator(operator, true);
+        next.addVenue(address(adapter));
+        address[] memory callers = new address[](2);
+        callers[0] = address(next);
+        callers[1] = address(GUARD);
+        bool[] memory perms = new bool[](2);
+        perms[0] = true;
+        vm.prank(holder);
+        ICallputTestAccount(ACCOUNT).setPermissions(callers, perms);
+        uint256 held = _held();
+        vm.prank(operator);
+        next.trade(SpinBotGuardV2.Trade(ACCOUNT, adapter, abi.encode(p), 0, 0, ""));
+        assertEq(held - _held(), 100_000, "the close was asked for");
+        // An open is still refused: the limits are zero.
+        CallputAdapter.Params memory open = _params();
+        open.asset = BTC;
+        open.longId = CALL_60K;
+        open.shortId = CALL_62K;
+        open.isCall = true;
+        open.amountIn = 1e6;
+        open.minSize = 1;
+        vm.prank(operator);
+        vm.expectRevert(SpinBotGuardV2.NotEnabled.selector);
+        next.trade(SpinBotGuardV2.Trade(ACCOUNT, adapter, abi.encode(open), 0, 0, ""));
+    }
+
     function test_only_the_admin_sets_the_route_the_fee_and_the_assets() public {
         CallputClaims c = new CallputClaims();
-        CallputAdapter a = new CallputAdapter(POSITIONS, SETTLE, CONTROLLER, address(USDG), c, UNISWAP, bytes32(0), 100);
+        CallputAdapter a = new CallputAdapter(POSITIONS, SETTLE, CONTROLLER, address(USDG), c, UNISWAP, bytes32(0), 100, ETH_USD, USDG_USD, 200, 25 hours);
         a.setRoute(bytes32(uint256(7)));
         a.setSwapFee(500);
         a.setAsset(3, address(0xA3));

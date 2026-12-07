@@ -5,12 +5,17 @@ import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 
 import {SpinPosition} from "./SpinPosition.sol";
 import {Withdrawable} from "../utils/Withdrawable.sol";
+import {RootHolder, IRootHolderRegistry} from "../utils/RootHolder.sol";
 
 interface IERC6551RegistryView {
     function account(address implementation, bytes32 salt, uint256 chainId, address tokenContract, uint256 tokenId)
         external
         view
         returns (address);
+}
+
+interface ISpinnersTokens {
+    function ownerOf(uint256 tokenId) external view returns (address);
 }
 
 /**
@@ -20,7 +25,8 @@ interface IERC6551RegistryView {
  * gains, the treasury and the gas refund caps.
  *
  * A position is a minimal clone of one implementation, at an address fixed by
- * the Spinner's token id and its generation. Its owner is the Spinner's
+ * the Spinner's collection, its token id and its generation. It keeps the
+ * collection it was made for. Its owner is the Spinner's
  * token-bound account (ERC-6551, salt 0). A position that escapes retires
  * itself, and the Spinner's next position is a new clone (the next
  * generation): calls made from a position during an escape (an approval, for
@@ -66,8 +72,8 @@ contract SpinPositions is Withdrawable {
     mapping(address => bool) public isOperator;
     /// adapter => risk class (1 to 255); 0 = not listed. A position allows a set of classes.
     mapping(address => uint8) public classOf;
-    /// tokenId => how many of its positions have retired; `positionOf` is the next one.
-    mapping(uint256 => uint256) public generation;
+    /// collection => tokenId => how many of its positions have retired; `positionIn` is the next one.
+    mapping(address => mapping(uint256 => uint256)) internal _generation;
 
     event PositionCreated(uint256 indexed tokenId, address position);
     event PositionRetired(uint256 indexed tokenId, address position, uint256 nextGeneration);
@@ -88,6 +94,7 @@ contract SpinPositions is Withdrawable {
     error Paused();
     error FeeTooHigh();
     error NotPosition();
+    error NoSuchToken();
 
     modifier onlyAdmin() {
         if (msg.sender != admin) revert NotAdmin();
@@ -124,33 +131,60 @@ contract SpinPositions is Withdrawable {
 
     // ── Positions ───────────────────────────────────────────────────────
 
-    /// @notice Creates the Spinner's position. Anyone may call it; there is one per token id and generation.
+    /// @notice Creates the position of the collection's Spinner `tokenId`, a token that exists. Anyone may
+    /// call it; there is one per collection, token id and generation.
     function create(uint256 tokenId) external returns (SpinPosition position) {
-        position = SpinPosition(payable(Clones.cloneDeterministic(implementation, _salt(tokenId, generation[tokenId]))));
-        position.initialize(tokenId);
+        address c = collection;
+        try ISpinnersTokens(c).ownerOf(tokenId) returns (address holder) {
+            if (holder == address(0)) revert NoSuchToken();
+        } catch {
+            revert NoSuchToken();
+        }
+        position = SpinPosition(payable(Clones.cloneDeterministic(implementation, _salt(c, tokenId, _generation[c][tokenId]))));
+        position.initialize(c, tokenId);
         emit PositionCreated(tokenId, address(position));
     }
 
-    /// @notice Called by the Spinner's position when it escapes: the Spinner's next position is a new one.
-    function retire(uint256 tokenId) external {
-        if (msg.sender != positionOf(tokenId)) revert NotPosition();
-        uint256 next = ++generation[tokenId];
+    /// @notice Called by a Spinner's position when it escapes: the Spinner's next position is a new one.
+    function retire(address collection_, uint256 tokenId) external {
+        if (msg.sender != positionIn(collection_, tokenId)) revert NotPosition();
+        uint256 next = ++_generation[collection_][tokenId];
         emit PositionRetired(tokenId, msg.sender, next);
+    }
+
+    /// @notice How many positions of the collection's Spinner `tokenId` have retired.
+    function generation(uint256 tokenId) external view returns (uint256) {
+        return _generation[collection][tokenId];
     }
 
     /// @notice The Spinner's position address, created or not.
     function positionOf(uint256 tokenId) public view returns (address) {
-        return positionAt(tokenId, generation[tokenId]);
+        return positionIn(collection, tokenId);
     }
 
     /// @notice The Spinner's position of generation `gen` (0 first), created or not; earlier ones are retired.
     function positionAt(uint256 tokenId, uint256 gen) public view returns (address) {
-        return Clones.predictDeterministicAddress(implementation, _salt(tokenId, gen));
+        return Clones.predictDeterministicAddress(implementation, _salt(collection, tokenId, gen));
+    }
+
+    /// @notice The position address of `collection_`'s Spinner `tokenId`, created or not.
+    function positionIn(address collection_, uint256 tokenId) public view returns (address) {
+        return Clones.predictDeterministicAddress(implementation, _salt(collection_, tokenId, _generation[collection_][tokenId]));
     }
 
     /// @notice The Spinner's token-bound account: the owner of its position.
     function accountOf(uint256 tokenId) external view returns (address) {
-        return registry.account(accountImplementation, bytes32(0), block.chainid, collection, tokenId);
+        return accountIn(collection, tokenId);
+    }
+
+    /// @notice The token-bound account of `collection_`'s Spinner `tokenId`.
+    function accountIn(address collection_, uint256 tokenId) public view returns (address) {
+        return registry.account(accountImplementation, bytes32(0), block.chainid, collection_, tokenId);
+    }
+
+    /// @notice The holder at the top of the ownership of `collection_`'s Spinner `tokenId` (`RootHolder`).
+    function rootHolder(address collection_, uint256 tokenId) external view returns (address) {
+        return RootHolder.find(IRootHolderRegistry(address(registry)), accountImplementation, collection_, tokenId);
     }
 
     // ── Operator ────────────────────────────────────────────────────────
@@ -209,8 +243,8 @@ contract SpinPositions is Withdrawable {
         emit FeeSet(feeBps_);
     }
 
-    /// @notice Sets the Spinner collection whose token ids the positions belong to. Positions made
-    /// for the previous collection keep their accounts.
+    /// @notice Sets the Spinner collection new positions are made for, and whose positions operators run.
+    /// Positions made for the previous collection keep their accounts.
     function setCollection(address collection_) external onlyAdmin {
         if (collection_ == address(0)) revert ZeroCollection();
         collection = collection_;
@@ -250,9 +284,9 @@ contract SpinPositions is Withdrawable {
 
     // ── Internal ────────────────────────────────────────────────────────
 
-    /// The first generation's salt is the token id, as before generations; later ones hash it with the generation.
-    function _salt(uint256 tokenId, uint256 gen) internal pure returns (bytes32) {
-        return gen == 0 ? bytes32(tokenId) : keccak256(abi.encode(tokenId, gen));
+    /// Every position's salt is a hash of its collection, token id and generation.
+    function _salt(address collection_, uint256 tokenId, uint256 gen) internal pure returns (bytes32) {
+        return keccak256(abi.encode(collection_, tokenId, gen));
     }
 
     /// The parent-chain data fee of this transaction on an Arbitrum chain; zero elsewhere. The call's gas is capped:

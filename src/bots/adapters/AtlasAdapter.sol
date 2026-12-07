@@ -45,8 +45,9 @@ interface IAtlasAdapterSpokePool {
  * against the owner's limits and takes its fee on it. No token moves, so the route is none.
  *
  * Home (`home` true): Across pays a contract in WETH, so what the Spinner's account on Arbitrum sends
- * home, and a refund, arrive in the token-bound account as WETH. The account unwraps all the WETH it
- * holds to ETH; with less than `minUnwrap`, the call reverts. The other fields are unused. The ETH comes in, as a
+ * home, and a refund, arrive in the token-bound account as WETH. The account unwraps `amount` of its
+ * WETH to ETH (all it holds, when that is less); with less than `minUnwrap`, the call reverts. The
+ * other fields are unused. The ETH comes in, as a
  * sale's does, and the guard takes its fee on it. The route is WETH's, open: the WETH is the account's
  * own, and it only becomes the account's ETH.
  *
@@ -72,6 +73,8 @@ contract AtlasAdapter is IVenueAdapter, AdminWithdrawable {
     address public immutable accountWeth;
     address public immutable atlasFactory;
     address public immutable atlasImplementation;
+    /// The Spinner collection the accounts on Arbitrum were made for: only its accounts trade here.
+    address public immutable collection;
 
     /// The least time Across has to fill a transfer.
     uint32 public constant MIN_FILL_PERIOD = 10 minutes;
@@ -93,6 +96,7 @@ contract AtlasAdapter is IVenueAdapter, AdminWithdrawable {
     error UnderMinimum();
     error NothingToUnwrap();
     error FillTooSoon();
+    error NotThisCollection();
 
     constructor(
         address spokePool_,
@@ -100,8 +104,10 @@ contract AtlasAdapter is IVenueAdapter, AdminWithdrawable {
         uint256 accountChainId_,
         address accountWeth_,
         address atlasFactory_,
-        address atlasImplementation_
+        address atlasImplementation_,
+        address collection_
     ) {
+        collection = collection_;
         spokePool = spokePool_;
         weth = weth_;
         accountChainId = accountChainId_;
@@ -138,14 +144,17 @@ contract AtlasAdapter is IVenueAdapter, AdminWithdrawable {
         returns (Call[] memory calls, Route memory route_)
     {
         Params memory p = abi.decode(params, (Params));
+        (, address tokenContract, uint256 tokenId) = IERC6551AccountToken(account).token();
+        if (tokenContract != collection) revert NotThisCollection();
         if (p.home) {
+            // `amount` of the account's WETH, or all it holds when that is less.
             uint256 wrapped = IAtlasAdapterWeth(weth).balanceOf(account);
+            if (p.amount < wrapped) wrapped = p.amount;
             if (wrapped == 0 || wrapped < minUnwrap) revert NothingToUnwrap();
             calls = new Call[](1);
             calls[0] = Call(weth, 0, abi.encodeCall(IAtlasAdapterWeth.withdraw, (wrapped)));
             return (calls, Route(weth, bytes32(0), true));
         }
-        (,, uint256 tokenId) = IERC6551AccountToken(account).token();
         if (p.amount < minTransfer) revert UnderMinimum();
         if (p.outputAmount > p.amount) revert OutputOverInput();
         uint256 fee = (p.amount * relayFeeBps) / 10_000 + relayFeeFlat;

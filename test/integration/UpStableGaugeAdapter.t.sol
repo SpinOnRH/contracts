@@ -106,7 +106,7 @@ contract UpStableGaugeAdapterFork is Test {
         vm.stopPrank();
 
         position = positions.create(ID);
-        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << STABLE_LP), uint64(block.timestamp + 365 days))));
+        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << STABLE_LP), uint64(block.timestamp + 365 days), type(uint256).max)));
         deal(USDG, address(position), 10_000 * E6);
         vm.deal(address(position), 0.002 ether);
     }
@@ -307,7 +307,7 @@ contract UpStableGaugeAdapterFork is Test {
     }
 
     function test_onlyAListedClassCanUseIt() public forked {
-        _asHolder(abi.encodeCall(SpinPosition.configure, (1 << 1, uint64(block.timestamp + 365 days))));
+        _asHolder(abi.encodeCall(SpinPosition.configure, (1 << 1, uint64(block.timestamp + 365 days), type(uint256).max)));
         (int24 lower, int24 upper) = _range(30);
         (bool ok, bytes memory reason) =
             _one(SpinPosition.Kind.Manage, UpGaugeVenue.Action.In, abi.encode(10_000 * E6, 5_000 * E6, lower, upper));

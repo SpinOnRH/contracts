@@ -82,7 +82,7 @@ contract MorphoVaultAdapterFork is Test {
 
         // The one-press setup: create the position, configure it from the account, fund it.
         position = positions.create(ID);
-        _asHolder(address(position), 0, abi.encodeCall(SpinPosition.configure, (1 << 1, uint64(block.timestamp + 365 days))));
+        _asHolder(address(position), 0, abi.encodeCall(SpinPosition.configure, (1 << 1, uint64(block.timestamp + 365 days), type(uint256).max)));
         deal(USDG, address(position), 10_000 * E6);
         vm.deal(address(position), 0.002 ether);
     }
@@ -176,6 +176,37 @@ contract MorphoVaultAdapterFork is Test {
         assertEq(SPARK.balanceOf(address(position)), 0);
         assertEq(position.venue(), address(0));
         assertGt(IERC20(USDG).balanceOf(account), 10_000 * E6, "principal and interest back in the account");
+    }
+
+    function test_aDepositThatMintsNoSharesIsRefused() public forked {
+        assertEq(SPARK.previewDeposit(1), 0, "one unit mints no share of the savings vault");
+        SpinPositions.Job[] memory jobs = new SpinPositions.Job[](1);
+        jobs[0] = SpinPositions.Job(ID, SpinPosition.Kind.Manage, address(spark), abi.encode(MorphoVaultAdapter.Action.In, uint256(1)));
+        vm.prank(operator);
+        assertFalse(positions.run(jobs)[0], "refused");
+        assertEq(position.venue(), address(0), "the position is not in the venue");
+        assertEq(position.deployed(), 0);
+        _asHolder(address(position), 0, abi.encodeCall(SpinPosition.withdraw, (address(0), 1e18, bytes(""))));
+        assertEq(IERC20(USDG).balanceOf(account), 10_000 * E6, "the holder takes it all");
+    }
+
+    function test_aPositionLeftWithNoSharesStillLeavesTheVenue() public forked {
+        _run(spark, SpinPosition.Kind.Manage, MorphoVaultAdapter.Action.In, 100 * E6);
+        // Its shares are gone (a harvest that burned the last of them would do it).
+        deal(address(SPARK), address(position), 0);
+        assertEq(SPARK.balanceOf(address(position)), 0);
+        uint256 snapshot = vm.snapshotState();
+
+        // The operator's exit settles it ...
+        _run(spark, SpinPosition.Kind.Manage, MorphoVaultAdapter.Action.Out, 0);
+        assertEq(position.venue(), address(0));
+        assertEq(position.lossCarry(), 100 * E6, "what did not come back is a loss");
+
+        // ... and so does the holder's full withdrawal.
+        vm.revertToState(snapshot);
+        _asHolder(address(position), 0, abi.encodeCall(SpinPosition.withdraw, (address(spark), 1e18, bytes(""))));
+        assertEq(position.venue(), address(0));
+        assertEq(IERC20(USDG).balanceOf(account), 9_900 * E6, "the idle USDG reached the account");
     }
 
     function test_moveBetweenTheTwoStableVenues() public forked {

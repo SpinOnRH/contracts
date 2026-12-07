@@ -49,10 +49,12 @@ interface IPonsCreatorEscrow {
  * keeps `account` as its first storage slot (inheriting this contract does).
  *
  * This implementation has no function that hands the creator role or the fee recipient to another
- * address. Anyone can claim a token's creator fees through it: what arrives is paid on at once, the
- * protocol's fee (`SpinnerCreatorVaults.feeOf`) to the protocol's treasury and the rest to the
- * account. The account is a Spinner's token-bound account, so the fees go to whoever holds the
- * Spinner. Only the account can change a Torch token's links (its metadata).
+ * address. Anyone can claim a token's creator fees through it: the claim brings them into the vault.
+ * The vault pays on what it holds, the protocol's fee (`SpinnerCreatorVaults.feeOf`) to the
+ * protocol's treasury and the rest to the account, when the account or its owner calls: a claim
+ * of theirs pays on at once, and `pay` pays on what other callers' claims brought in. The account
+ * is a Spinner's token-bound account, so the fees go to whoever holds the Spinner. Only the account
+ * can change a Torch token's links (its metadata).
  */
 contract SpinnerCreatorVault is Initializable {
     using SafeERC20 for IERC20;
@@ -69,6 +71,7 @@ contract SpinnerCreatorVault is Initializable {
     event Paid(address indexed token, uint256 amount, uint256 fee);
 
     error NotAccount();
+    error NotAccountOrOwner();
 
     constructor(
         SpinnerCreatorVaults vaults_,
@@ -99,16 +102,16 @@ contract SpinnerCreatorVault is Initializable {
         torchRouter.acceptCreator(token);
     }
 
-    /// @notice Claims `token`'s creator fees (in its quote: ETH or the pair token) and pays them on.
+    /// @notice Claims `token`'s creator fees (in its quote: ETH or the pair token); pays them on for the account or its owner.
     function claimTorch(address token) external {
         torchRouter.claim(token);
-        _pay(torchFactory.quoteOf(token));
+        if (_paysOn(msg.sender)) _pay(torchFactory.quoteOf(token));
     }
 
-    /// @notice Takes `token`'s unconverted creator share in kind and pays it on.
+    /// @notice Takes `token`'s unconverted creator share in kind; pays it on for the account or its owner.
     function claimTorchTokens(address token) external {
         torchRouter.claimTokens(token);
-        _pay(token);
+        if (_paysOn(msg.sender)) _pay(token);
     }
 
     /// @notice Sets a Torch token's metadata (its links). Only the account.
@@ -139,25 +142,36 @@ contract SpinnerCreatorVault is Initializable {
         }
     }
 
-    /// @notice Claims the ETH creator fees Pons holds for this vault and pays them on.
+    /// @notice Claims the ETH creator fees Pons holds for this vault; pays them on for the account or its owner.
     function claimPons() external {
         IPonsCreatorEscrow escrow = ponsEscrow;
         if (escrow.balanceOf(address(this)) != 0) escrow.claim();
-        _pay(address(0));
+        if (_paysOn(msg.sender)) _pay(address(0));
     }
 
-    /// @notice Claims the creator fees Pons holds for this vault in the ERC-20 `token` (a pair token) and pays them on.
+    /// @notice Claims the creator fees Pons holds for this vault in the ERC-20 `token` (a pair token); pays them on
+    /// for the account or its owner.
     function claimPonsToken(address token) external {
         IPonsCreatorEscrow escrow = ponsEscrow;
         if (escrow.balanceOfToken(address(this), token) != 0) escrow.claimToken(token);
-        _pay(token);
+        if (_paysOn(msg.sender)) _pay(token);
     }
 
     // ── Paying on ───────────────────────────────────────────────────────
 
-    /// @notice Pays on everything this vault holds of `token` (zero: ETH), as a claim does.
+    /// @notice Pays on everything this vault holds of `token` (zero: ETH). Only the account or its owner.
     function pay(address token) external {
+        if (!_paysOn(msg.sender)) revert NotAccountOrOwner();
         _pay(token);
+    }
+
+    /// Whether `caller` is the account or, where the account names one (`owner()`), its owner.
+    function _paysOn(address caller) internal view returns (bool) {
+        address a = account;
+        if (caller == a) return true;
+        if (a.code.length == 0) return false;
+        (bool ok, bytes memory data) = a.staticcall(abi.encodeWithSignature("owner()"));
+        return ok && data.length == 32 && abi.decode(data, (uint256)) == uint256(uint160(caller));
     }
 
     function _pay(address token) internal {

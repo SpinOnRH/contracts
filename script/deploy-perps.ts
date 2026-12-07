@@ -81,7 +81,7 @@ const A = {
   inbox: artifact("SpinPerpsInbox"),
   account: artifact("SpinPerpsAccount"),
   factory: artifact("SpinPerpsFactory"),
-  adapter: artifact("PerpsAdapter"),
+  adapter: artifact("HyperliquidAdapter"),
   guard: artifact("SpinBotGuard"),
 };
 const main = JSON.parse(readFileSync(join(ROOT, "deployments", "4663.json"), "utf8")) as { contracts: Record<string, Address> };
@@ -140,7 +140,7 @@ await call(perps, factory, A.factory.abi, "setOperator", [deployer.address, true
 await call(perps, factory, A.factory.abi, "setBuilder", [BUILDER, BUILDER_FEE_RATE], async () => same(await read(perps, factory!, A.factory.abi, "builder"), BUILDER));
 
 console.log("3. The adapter (Robinhood Chain)");
-const adapter = factory && inbox && implementation && (await deploy(home, "PerpsAdapter", A.adapter, [SPOKE_HOME, USDG, inbox, 999n, USDC_PERPS, factory, implementation, ROUTE]));
+const adapter = factory && inbox && implementation && (await deploy(home, "HyperliquidAdapter", A.adapter, [SPOKE_HOME, USDG, inbox, 999n, USDC_PERPS, factory, implementation, ROUTE, COLLECTION]));
 await call(home, adapter || undefined, A.adapter.abi, "setTreasury", [TREASURY], async () => same(await read(home, adapter as Address, A.adapter.abi, "treasury"), TREASURY));
 
 console.log("4. The two chains agree");

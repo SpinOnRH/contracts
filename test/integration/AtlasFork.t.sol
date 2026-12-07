@@ -505,7 +505,7 @@ contract AtlasRobinhoodForkTest is Test {
             vm.createSelectFork(rpc);
             on = true;
         }
-        adapter = new AtlasAdapter(SPOKE, WETH, 42161, ARB_WETH, address(factory), address(implementation));
+        adapter = new AtlasAdapter(SPOKE, WETH, 42161, ARB_WETH, address(factory), address(implementation), GUARD.collection());
         if (!on) return;
         address admin = GUARD.admin();
         vm.startPrank(admin);
@@ -522,8 +522,9 @@ contract AtlasRobinhoodForkTest is Test {
         return abi.encode(AtlasAdapter.Params(false, amount, output, address(0), t, t + 3600, 0));
     }
 
-    function _home() internal pure returns (bytes memory) {
-        return abi.encode(AtlasAdapter.Params(true, 0, 0, address(0), 0, 0, 0));
+    /// Home with `amount` of the account's WETH: what a transfer delivered.
+    function _home(uint256 amount) internal pure returns (bytes memory) {
+        return abi.encode(AtlasAdapter.Params(true, amount, 0, address(0), 0, 0, 0));
     }
 
     function test_theAccountAddressIsTheFactorys() public view {
@@ -588,18 +589,18 @@ contract AtlasRobinhoodForkTest is Test {
         if (!on) return;
         vm.prank(operator);
         vm.expectRevert(AtlasAdapter.NothingToUnwrap.selector);
-        GUARD.trade(ACCOUNT, adapter, _home());
-        vm.deal(address(this), 1 ether);
+        GUARD.trade(ACCOUNT, adapter, _home(1 ether));
+        vm.deal(address(this), 3 ether);
         // A gift of a little WETH is not a trade: each trade refunds the operator's gas from the account.
         IWrapped(WETH).deposit{value: 0.001 ether}();
         IWrapped(WETH).transfer(ACCOUNT, 0.001 ether);
         vm.prank(operator);
         vm.expectRevert(AtlasAdapter.NothingToUnwrap.selector);
-        GUARD.trade(ACCOUNT, adapter, _home());
+        GUARD.trade(ACCOUNT, adapter, _home(1 ether));
         // Across pays a contract in WETH: 0.02 arrives.
         IWrapped(WETH).deposit{value: 0.02 ether}();
         IWrapped(WETH).transfer(ACCOUNT, 0.02 ether);
-        (AtlasAdapter.Call[] memory calls, AtlasAdapter.Route memory route) = adapter.plan(ACCOUNT, _home());
+        (AtlasAdapter.Call[] memory calls, AtlasAdapter.Route memory route) = adapter.plan(ACCOUNT, _home(0.021 ether));
         assertEq(calls.length, 1);
         assertEq(calls[0].target, WETH);
         assertEq(calls[0].value, 0);
@@ -607,7 +608,7 @@ contract AtlasRobinhoodForkTest is Test {
         assertTrue(route.open);
         uint256 treasuryBefore = GUARD.treasury().balance;
         vm.prank(operator);
-        int256 delta = GUARD.trade(ACCOUNT, adapter, _home());
+        int256 delta = GUARD.trade(ACCOUNT, adapter, _home(0.021 ether));
         assertEq(delta, 0.021 ether, "all the WETH became ETH");
         assertEq(IWrapped(WETH).balanceOf(ACCOUNT), 0);
         // The guard took its fee on the ETH that came in, as on a sale.
@@ -618,8 +619,48 @@ contract AtlasRobinhoodForkTest is Test {
         vm.prank(IOwnedAccount(ACCOUNT).owner());
         GUARD.configure(ACCOUNT, SpinBotGuard.Limits(0, 0, uint64(block.timestamp + 1 days)));
         vm.prank(operator);
-        assertEq(GUARD.trade(ACCOUNT, adapter, _home()), 0.01 ether);
+        assertEq(GUARD.trade(ACCOUNT, adapter, _home(0.01 ether)), 0.01 ether);
     }
+
+    function test_home_unwrapsWhatTheTransferDelivered_theHoldersOwnWethStaysWeth() public {
+        if (!on) return;
+        // The holder keeps 1 WETH in the account; a transfer home then delivers 0.02.
+        vm.deal(address(this), 3 ether);
+        IWrapped(WETH).deposit{value: 1.02 ether}();
+        IWrapped(WETH).transfer(ACCOUNT, 1.02 ether);
+        uint256 treasuryBefore = GUARD.treasury().balance;
+        vm.prank(operator);
+        int256 delta = GUARD.trade(ACCOUNT, adapter, _home(0.02 ether));
+        assertEq(delta, 0.02 ether, "the delivered amount became ETH");
+        assertEq(IWrapped(WETH).balanceOf(ACCOUNT), 1 ether, "the holder's WETH is as it was");
+        assertEq(GUARD.treasury().balance - treasuryBefore, (0.02 ether * uint256(GUARD.feeBps())) / 10_000, "the fee is on the delivered amount only");
+        // No amount, or one under the least: no trade.
+        vm.prank(operator);
+        vm.expectRevert(AtlasAdapter.NothingToUnwrap.selector);
+        GUARD.trade(ACCOUNT, adapter, _home(0));
+        vm.prank(operator);
+        vm.expectRevert(AtlasAdapter.NothingToUnwrap.selector);
+        GUARD.trade(ACCOUNT, adapter, _home(0.001 ether));
+    }
+
+    function test_onlyAccountsOfTheAdaptersCollectionTradeThroughIt() public {
+        if (!on) return;
+        assertEq(adapter.collection(), GUARD.collection());
+        // The account of the same token id in another collection: its money would reach the first collection's account.
+        address other = IOtherCollectionAccounts(0x000000006551c19487814612e58FE06813775758).createAccount(
+            0x41C8f39463A868d3A88af00cd0fe7102F30E44eC, bytes32(0), block.chainid, makeAddr("another collection"), 12
+        );
+        vm.expectRevert(AtlasAdapter.NotThisCollection.selector);
+        adapter.plan(other, _out(0.01 ether, 0.00995 ether));
+        vm.expectRevert(AtlasAdapter.NotThisCollection.selector);
+        adapter.plan(other, _home(0.02 ether));
+    }
+}
+
+interface IOtherCollectionAccounts {
+    function createAccount(address implementation, bytes32 salt, uint256 chainId, address tokenContract, uint256 tokenId)
+        external
+        returns (address);
 }
 
 /// The message the registrar signs for a Spinner's ATLAS address (apps/signer), the same here and there.

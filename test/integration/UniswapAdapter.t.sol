@@ -12,6 +12,60 @@ import {Routes} from "../../src/bots/Routes.sol";
 import {IERC20} from "../../src/interfaces/IERC20.sol";
 import {Spinners} from "../../src/collection/Spinners.sol";
 
+interface IThinPoolManager {
+    struct MintParams {
+        address token0;
+        address token1;
+        uint24 fee;
+        int24 tickLower;
+        int24 tickUpper;
+        uint256 amount0Desired;
+        uint256 amount1Desired;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        address recipient;
+        uint256 deadline;
+    }
+
+    function createAndInitializePoolIfNecessary(address token0, address token1, uint24 fee, uint160 sqrtPriceX96)
+        external
+        payable
+        returns (address pool);
+    function mint(MintParams calldata params) external payable returns (uint256, uint128, uint256, uint256);
+}
+
+interface IWrappedEth {
+    function deposit() external payable;
+}
+
+/// A plain token for a pool with little in it.
+contract ThinToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    constructor() {
+        balanceOf[msg.sender] = 1_000 ether;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
 interface ITokenboundPermissions {
     function setPermissions(address[] calldata callers, bool[] calldata permissions) external;
 }
@@ -340,6 +394,33 @@ contract UniswapAdapterFork is Test {
         p.amountIn = 0.05 ether;
         vm.expectRevert(abi.encodeWithSelector(HookListUser.HookNotAllowed.selector, HOOKR));
         uni.plan(account, abi.encode(p));
+    }
+
+    /// A V3 pool of a new token against wrapped ETH at a price of 1, with about 0.02 of each in a narrow range.
+    function _thinPool() internal returns (address token) {
+        IThinPoolManager npm = IThinPoolManager(0x73991a25C818Bf1f1128dEAaB1492D45638DE0D3);
+        token = address(new ThinToken());
+        vm.deal(address(this), 1 ether);
+        IWrappedEth(WETH).deposit{value: 1 ether}();
+        ThinToken(token).approve(address(npm), type(uint256).max);
+        IERC20(WETH).approve(address(npm), type(uint256).max);
+        (address t0, address t1) = token < WETH ? (token, WETH) : (WETH, token);
+        npm.createAndInitializePoolIfNecessary(t0, t1, 3000, 2 ** 96);
+        npm.mint(IThinPoolManager.MintParams(t0, t1, 3000, -600, 600, 0.02 ether, 0.02 ether, 0, 0, address(this), block.timestamp));
+    }
+
+    function test_ethAPoolDoesNotTakeGoesBackToTheAccount() public forked {
+        address token = _thinPool();
+        uint256 ethBefore = account.balance;
+        // Five times what the pool's range can take.
+        _trade(_v3(token, 3000), true, 0.1 ether);
+        uint256 spent = ethBefore - account.balance;
+        assertGt(IERC20(token).balanceOf(account), 0.015 ether, "the pool's tokens came");
+        assertLt(spent, 0.025 ether, "for what the pool took and the fee on that: the rest is back in the account");
+        assertGt(spent, 0.015 ether);
+        assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "nothing is left in the router");
+        assertEq(UNIVERSAL_ROUTER.balance, 0);
+        assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
     }
 
     function test_aMinimumTheMarketCannotMeetReverts() public forked {

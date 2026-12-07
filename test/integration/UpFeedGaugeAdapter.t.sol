@@ -108,7 +108,7 @@ contract UpFeedGaugeAdapterFork is Test {
         vm.stopPrank();
 
         position = positions.create(ID);
-        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << 2) | (1 << ACTIVE), uint64(block.timestamp + 365 days))));
+        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << 2) | (1 << ACTIVE), uint64(block.timestamp + 365 days), type(uint256).max)));
         deal(USDG, address(position), 10_000 * E6);
         vm.deal(address(position), 0.002 ether);
     }

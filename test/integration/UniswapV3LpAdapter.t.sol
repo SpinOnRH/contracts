@@ -104,7 +104,7 @@ contract UniswapV3LpAdapterFork is Test {
         vm.stopPrank();
 
         position = positions.create(ID);
-        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << 2), uint64(block.timestamp + 365 days))));
+        _asHolder(abi.encodeCall(SpinPosition.configure, ((1 << 1) | (1 << 2), uint64(block.timestamp + 365 days), type(uint256).max)));
         deal(USDG, address(position), 10_000 * E6);
         vm.deal(address(position), 0.002 ether);
     }
@@ -167,6 +167,17 @@ contract UniswapV3LpAdapterFork is Test {
         vm.stopPrank();
     }
 
+    /// Opens a range with 10,000 USDG and no swap, wholly on the USDG side of the price: it holds no WETH.
+    function _enterUsdgOnly() internal {
+        (int24 lower, int24 upper) = _range(0);
+        (lower, upper) = lp.wethIsToken0() ? (lower - 3_000, upper - 1_000) : (lower + 1_000, upper + 3_000);
+        (bool ok, bytes memory reason) =
+            _job(SpinPosition.Kind.Manage, UniswapV3LpAdapter.Action.In, abi.encode(10_000 * E6, 0, lower, upper));
+        if (!ok) emit log_bytes(reason);
+        assertTrue(ok, "entered");
+        assertEq(IERC20(WETH).balanceOf(address(position)), 0, "no WETH came back");
+    }
+
     // ── Tests ───────────────────────────────────────────────────────────
 
     function test_inOpensOneRangeInThePosition() public forked {
@@ -215,6 +226,46 @@ contract UniswapV3LpAdapterFork is Test {
         _asHolder(abi.encodeCall(SpinPosition.withdraw, (address(lp), 1e18, bytes(""))));
         assertEq(NPM.balanceOf(address(position)), 0);
         assertGt(IERC20(USDG).balanceOf(account), 9_980 * E6);
+    }
+
+    function test_oneWeiOfWethSentToTheAdapterStopsNoExit() public forked {
+        _enterUsdgOnly();
+        // The exit has no WETH of its own to sell: the sale is of the stranger's wei alone.
+        deal(WETH, address(lp), 1);
+        (bool ok, bytes memory reason) = _job(SpinPosition.Kind.Manage, UniswapV3LpAdapter.Action.Out, "");
+        if (!ok) emit log_bytes(reason);
+        assertTrue(ok, "out");
+        assertEq(position.venue(), address(0));
+        assertGt(IERC20(USDG).balanceOf(address(position)), 9_999 * E6, "all the USDG is back");
+    }
+
+    function test_dustWethInThePositionStopsNoExitAndNoPartialWithdrawal() public forked {
+        _enterUsdgOnly();
+        // Worth less than a hundredth of a cent: its sale rounds to a few of USDG's smallest units.
+        deal(WETH, address(position), 1e10);
+        _asHolder(abi.encodeCall(SpinPosition.withdraw, (address(lp), 0.5e18, bytes(""))));
+        assertGt(IERC20(USDG).balanceOf(account), 4_999 * E6, "half to the account");
+        assertEq(IERC20(WETH).balanceOf(address(position)), 5e9, "half the dust was sold with it");
+        (bool ok, bytes memory reason) = _job(SpinPosition.Kind.Manage, UniswapV3LpAdapter.Action.Out, "");
+        if (!ok) emit log_bytes(reason);
+        assertTrue(ok, "out");
+        assertEq(IERC20(WETH).balanceOf(address(position)), 0);
+        assertEq(position.venue(), address(0));
+    }
+
+    function test_aSmallSaleIsStillHeldToTheBand() public forked {
+        _enterUsdgOnly();
+        // A thousandth of an ETH, a few dollars: the allowance is one of USDG's smallest units, not a price.
+        deal(WETH, address(position), 0.001 ether);
+        address pusher = makeAddr("pusher");
+        deal(WETH, pusher, 2_000 ether);
+        vm.startPrank(pusher);
+        IERC20(WETH).approve(address(ROUTER), type(uint256).max);
+        ROUTER.exactInputSingle(ISwapRouter02.ExactInputSingleParams(WETH, USDG, 100, pusher, 2_000 ether, 0, 0));
+        vm.stopPrank();
+        (bool ok, bytes memory reason) = _job(SpinPosition.Kind.Manage, UniswapV3LpAdapter.Action.Out, "");
+        assertFalse(ok, "refused");
+        assertEq(bytes4(reason), WethUsdgVenue.PriceOff.selector);
     }
 
     function test_anNftSentByAStrangerIsIgnored() public forked {

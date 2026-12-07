@@ -9,20 +9,19 @@ import {IPositionAdapter} from "./IPositionAdapter.sol";
 import {Withdrawable} from "../utils/Withdrawable.sol";
 
 interface ISpinPositions {
-    function collection() external view returns (address);
     function usdg() external view returns (address);
-    function accountOf(uint256 tokenId) external view returns (address);
+    function accountIn(address collection, uint256 tokenId) external view returns (address);
+    function rootHolder(address collection, uint256 tokenId) external view returns (address);
     function classOf(address adapter) external view returns (uint8);
     function feeBps() external view returns (uint16);
     function treasury() external view returns (address);
     function maxGasPrice() external view returns (uint256);
     function maxGasRefund() external view returns (uint256);
-    function retire(uint256 tokenId) external;
-    function positionOf(uint256 tokenId) external view returns (address);
+    function retire(address collection, uint256 tokenId) external;
+    function positionIn(address collection, uint256 tokenId) external view returns (address);
 }
 
 interface ISpinnersView {
-    function ownerOf(uint256 tokenId) external view returns (address);
     function isActive(uint256 tokenId) external view returns (bool);
 }
 
@@ -31,8 +30,10 @@ interface ISpinnersView {
  * @notice One Spinner's USDG position: a single balance, held in one listed
  * venue at a time, or idle. The owner is the Spinner's token-bound account.
  *
- * The owner sets the risk classes operators may use and an expiry
- * (`configure`). Operators, through the SpinPositions contract, put USDG into
+ * The owner sets the risk classes operators may use, an expiry and the most
+ * realised loss operators may carry (`configure`). While `lossCarry` is above
+ * that, operators put nothing into a venue; they can still take the balance
+ * out. Operators, through the SpinPositions contract, put USDG into
  * a venue whose class is allowed,
  * take it out, and collect income (`harvest`). The position measures its own
  * USDG around every action:
@@ -63,7 +64,7 @@ interface ISpinnersView {
  * in the position until the escape is used, so that exit can pay its gas.
  * An escape retires the position: operators can no longer act on it, and the
  * Spinner's next position is a new one (SpinPositions). The owner keeps every
- * way out of a retired position.
+ * way out of a retired position, and its later escapes need no new request.
  * The owner can also withdraw any ETH and any idle USDG at any time, and any
  * other ERC-20 token while the position is idle (`withdrawEth`, `withdrawToken`),
  * always to itself (the Spinner's wallet).
@@ -72,7 +73,8 @@ interface ISpinnersView {
  * was, before the operator's gas refund. The refund follows the same rules as
  * SpinBotGuard: measured gas plus an overhead, at a capped gas price, plus any
  * parent-chain fee, never more than a cap. A job that reverts pays its gas the
- * same way (`chargeFailed`), while the position is enabled and its float can.
+ * same way (`chargeFailed`), while the position is enabled and its float can;
+ * while an escape is requested, that charge leaves the float one full refund.
  */
 contract SpinPosition is Withdrawable {
     enum Kind {
@@ -85,12 +87,16 @@ contract SpinPosition is Withdrawable {
     uint256 public constant WHOLE = 1e18;
 
     ISpinPositions public factory;
+    /// The Spinner collection this position was made for.
+    address public collection;
     uint256 public tokenId;
 
     /// Bit n set: venues of risk class n are allowed (bit 0 is never set: class 0 means not listed).
     uint256 public allowedClasses;
     uint64 public expiresAt;
-    /// The NFT owner who set the classes and expiry; a new owner must configure again.
+    /// The most `lossCarry` with which operators still put USDG into a venue.
+    uint256 public maxLoss;
+    /// The Spinner's root holder (`RootHolder`) who set the classes, expiry and loss limit; a new one must configure again.
     address public configuredBy;
 
     /// The adapter the balance is in; zero while idle.
@@ -106,7 +112,7 @@ contract SpinPosition is Withdrawable {
 
     uint256 private _locked;
 
-    event Configured(uint256 allowedClasses, uint64 expiresAt, address indexed by);
+    event Configured(uint256 allowedClasses, uint64 expiresAt, uint256 maxLoss, address indexed by);
     event Entered(address indexed adapter, uint256 amount);
     event Exited(address indexed adapter, uint256 back, int256 result);
     event Harvested(address indexed adapter, uint256 amount);
@@ -141,6 +147,8 @@ contract SpinPosition is Withdrawable {
     error EscapePending();
     error FloatTooLow();
     error Retired();
+    error NoHolder();
+    error OverLossLimit();
 
     modifier nonReentrant() {
         if (_locked != 1) revert Reentrant();
@@ -155,9 +163,10 @@ contract SpinPosition is Withdrawable {
     }
 
     /// @notice Called once by SpinPositions when it creates the clone.
-    function initialize(uint256 tokenId_) external {
+    function initialize(address collection_, uint256 tokenId_) external {
         if (address(factory) != address(0)) revert AlreadyInitialized();
         factory = ISpinPositions(msg.sender);
+        collection = collection_;
         tokenId = tokenId_;
         _locked = 1;
     }
@@ -184,19 +193,23 @@ contract SpinPosition is Withdrawable {
 
     /// @notice The Spinner's token-bound account.
     function owner() public view returns (address) {
-        return factory.accountOf(tokenId);
+        return factory.accountIn(collection, tokenId);
     }
 
     // ── Owner ───────────────────────────────────────────────────────────
 
-    /// @notice Sets the risk classes operators may use (bit n for class n) and when their access ends.
+    /// @notice Sets the risk classes operators may use (bit n for class n), when their access ends, and
+    /// the most realised loss (`lossCarry`, in USDG) with which they still put USDG into a venue.
     /// No classes or a past expiry switches operators off; the owner can still withdraw.
-    function configure(uint256 allowedClasses_, uint64 expiresAt_) external onlyOwner {
+    function configure(uint256 allowedClasses_, uint64 expiresAt_, uint256 maxLoss_) external onlyOwner {
         if (allowedClasses_ & 1 != 0) revert BadClasses();
+        address holder = factory.rootHolder(collection, tokenId);
+        if (holder == address(0)) revert NoHolder();
         allowedClasses = allowedClasses_;
         expiresAt = expiresAt_;
-        configuredBy = ISpinnersView(factory.collection()).ownerOf(tokenId);
-        emit Configured(allowedClasses_, expiresAt_, configuredBy);
+        maxLoss = maxLoss_;
+        configuredBy = holder;
+        emit Configured(allowedClasses_, expiresAt_, maxLoss_, holder);
     }
 
     /// @notice Takes `fraction` (of WHOLE) of the position to the owner. The venue (if any) is exited by
@@ -268,9 +281,10 @@ contract SpinPosition is Withdrawable {
         emit EscapeRequested(escapeAt);
     }
 
-    /// @notice After the escape delay, any call from the position. It retires the position.
+    /// @notice After the escape delay, any call from the position. It retires the position; a retired
+    /// position's later calls need no request.
     function escape(address target, uint256 value, bytes calldata data) external onlyOwner nonReentrant returns (bytes memory) {
-        if (escapeAt == 0 || block.timestamp < escapeAt) revert EscapeNotOpen();
+        if (!retired && (escapeAt == 0 || block.timestamp < escapeAt)) revert EscapeNotOpen();
         (bool ok, bytes memory ret) = target.call{value: value}(data);
         if (!ok) _bubble(ret);
         // Funds that leave this way are not settled, so the book starts again from nothing.
@@ -280,7 +294,7 @@ contract SpinPosition is Withdrawable {
         escapeAt = 0;
         if (!retired) {
             retired = true;
-            if (factory.positionOf(tokenId) == address(this)) factory.retire(tokenId);
+            if (factory.positionIn(collection, tokenId) == address(this)) factory.retire(collection, tokenId);
         }
         emit Escaped(target, value, data);
         return ret;
@@ -321,6 +335,7 @@ contract SpinPosition is Withdrawable {
             _realise(afterAction - before);
         } else if (afterAction < before) {
             if (escapeAt != 0) revert EscapePending();
+            if (lossCarry > maxLoss) revert OverLossLimit();
             uint8 riskClass = factory.classOf(adapter);
             if (riskClass == 0) revert NotListed();
             if ((allowedClasses >> riskClass) & 1 == 0) revert ClassNotAllowed();
@@ -332,14 +347,15 @@ contract SpinPosition is Withdrawable {
             _exit(adapter, afterAction - before, 0, new address[](0), new uint256[](0));
         }
 
-        uint256 refund = _refund(gasAtStart - gasleft() + overhead, operator, parentFee);
+        uint256 refund = _refund(gasAtStart - gasleft() + overhead, operator, parentFee, 0);
         if (refund > 0) emit GasRefunded(operator, refund);
     }
 
     /// @notice A job of `kind` that reverted still pays its own gas, as a failed transaction would: measured
     /// by SpinPositions around the job, refunded to its operator under the same price and cap. Only
     /// SpinPositions calls it, only for a position its holder has enabled; it reverts (and the charge
-    /// is skipped) when the float cannot pay.
+    /// is skipped) when the float cannot pay. While an escape is requested the charge leaves the float
+    /// `maxGasRefund`, which the exit's own refund may need.
     function chargeFailed(Kind kind, uint256 gasUsed, address operator, uint256 overhead, uint256 parentFee)
         external
         nonReentrant
@@ -349,30 +365,31 @@ contract SpinPosition is Withdrawable {
         // While an escape is requested, only a failed exit pays its gas without the holder's switch:
         // the float waits for that exit.
         if (escapeAt == 0 || venue == address(0) || kind != Kind.Manage) _requireEnabled();
-        uint256 refund = _refund(gasUsed + overhead, operator, parentFee);
+        uint256 reserve = escapeAt != 0 && venue != address(0) ? factory.maxGasRefund() : 0;
+        uint256 refund = _refund(gasUsed + overhead, operator, parentFee, reserve);
         if (refund > 0) emit FailedJobCharged(operator, refund);
     }
 
     // ── Internal ────────────────────────────────────────────────────────
 
     /// Pays the operator for `gas` at the transaction's gas price (at most SpinPositions'
-    /// `maxGasPrice`), plus `parentFee`, at most `maxGasRefund`, from the float.
-    function _refund(uint256 gas, address operator, uint256 parentFee) internal returns (uint256 refund) {
+    /// `maxGasPrice`), plus `parentFee`, at most `maxGasRefund`, from the float, which keeps `reserve`.
+    function _refund(uint256 gas, address operator, uint256 parentFee, uint256 reserve) internal returns (uint256 refund) {
         uint256 price = tx.gasprice < factory.maxGasPrice() ? tx.gasprice : factory.maxGasPrice();
         refund = gas * price + parentFee;
         uint256 cap = factory.maxGasRefund();
         if (refund > cap) refund = cap;
         if (refund == 0) return 0;
-        if (address(this).balance < refund) revert CannotPayGas();
+        if (address(this).balance < refund + reserve) revert CannotPayGas();
         (bool ok,) = operator.call{value: refund}("");
         if (!ok) revert TransferFailed();
     }
 
     function _requireEnabled() internal view {
         if (allowedClasses == 0 || block.timestamp >= expiresAt) revert NotEnabled();
-        ISpinnersView spinners = ISpinnersView(factory.collection());
-        if (spinners.ownerOf(tokenId) != configuredBy) revert NotEnabled();
-        if (!spinners.isActive(tokenId)) revert NotActive();
+        address holder = configuredBy;
+        if (holder == address(0) || factory.rootHolder(collection, tokenId) != holder) revert NotEnabled();
+        if (!ISpinnersView(collection).isActive(tokenId)) revert NotActive();
     }
 
     /// A full exit of `adapter` that returned `back` USDG and, in the owner's withdrawal, `kept` tokens
