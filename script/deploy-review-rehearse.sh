@@ -9,7 +9,8 @@
 #
 # It runs the dry run, the deployment, the deployment again (nothing may be sent a second time),
 # script/deploy-review-check.ts (settings, a holder's move, trades through both guards), the path
-# where the admin is another address (the proposals are printed), and --retire.
+# where the admin is another address (the proposals are printed), --retire, and the dry run of
+# script/safe.ts move, which must name each new contract's role.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -85,5 +86,14 @@ deploy --send --retire | grep -E "removeVenue" | cut -c1-150
 deploy --send --retire > "$TMP/retired.txt"
 if grep -E ": deployed 0x|: sent$" "$TMP/retired.txt"; then fail "a run after --retire sent"; fi
 echo "  ok: a run after --retire sends nothing"
+
+step "7. script/safe.ts finds each new contract's role (its dry run of the move)"
+SAFE_SIGNER_KEY="$COSIGNER_KEY" node --import tsx script/safe.ts move --chain robinhood > "$TMP/move.txt"
+for name in SpinBotGuardV2 UniswapAdapter FoboAdapter LongAdapter PairLaunchAdapter CallputAdapter HyperliquidAdapter AtlasAdapter SpinPositions \
+  positions.steakhouse positions.spark positions.uniswap-v3 positions.fables positions.up-weth positions.nvda positions.gld positions.coin positions.ausd; do
+  grep -qE "^    $name\.setAdmin\(Safe\): to send" "$TMP/move.txt" || { cat "$TMP/move.txt"; fail "the move does not name $name"; }
+done
+if grep -q "NOT MOVED" "$TMP/move.txt"; then cat "$TMP/move.txt"; fail "a role cannot move"; fi
+echo "  ok: the move names the new guard, the 7 adapters, SpinPositions and its 9 venues ($(grep -c 'to send' "$TMP/move.txt") calls in all)"
 
 printf '\nThe rehearsal passed.\n'
