@@ -5,8 +5,11 @@
   ],
   "SpinPerpsAccount": "0x213d6e181048007e2da2203fa3722819d24973bc",
   "SpinPerpsFactory": "0x9a74b2762ba7749a02ebf92106b814c358317f00",
-  "PerpsAdapter": "0x01b2c57835f2b8890dd71db31c713c8928ef82e5",
   "route": "0x210f57dc2e77479f0bcbac9423df139a9bad5cabbdc7de63f8c8f4ed1e0d7f55",
   "guard": "0xc82694a63ccf7b65d911d2ad132159f8506d439b",
-  "collection": "0xcdbce79e9a7c6815e7e2926f410a92ab666fdfb5"
+  "collection": "0xcdbce79e9a7c6815e7e2926f410a92ab666fdfb5",
+  "replaced": [
+    "0x01b2c57835f2b8890dd71db31c713c8928ef82e5"
+  ],
+  "HyperliquidAdapter": "0x08f8fd4eb2f96d8446fb2934933879a02e04d36d"
 }
