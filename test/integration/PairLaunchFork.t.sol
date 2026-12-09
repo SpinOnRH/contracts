@@ -257,6 +257,24 @@ contract PairLaunchFork is Test, ThinPools {
         assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "no wrapped ETH is left in the router");
     }
 
+    function test_theViaTokenASecondV3PoolDoesNotTakeGoesToTheAccount() public forked {
+        // The first V3 pool takes all the ETH; the second takes about a quarter of the via token that came.
+        address via = _thinV3ViaThenThinUsdg();
+        uint256 ethBefore = account.balance;
+        vm.prank(operator);
+        guard.trade(
+            account,
+            pair,
+            _params(
+                PONS_POOL, true, USDG_POOL_TOKEN, 0.1 ether, 1, 0, PairLaunchAdapter.Hop(false, via, THIN_V3_FEE, 0, address(0), THIN_V3_FEE, 0, address(0))
+            )
+        );
+        assertEq(ethBefore - account.balance, 0.1005 ether, "the first pool took all the ETH (and the fee of 0.5% was paid)");
+        assertGt(IERC20(USDG_POOL_TOKEN).balanceOf(account), 0, "the token came");
+        assertEq(IERC20(via).balanceOf(UNIVERSAL_ROUTER), 0, "none of the via token is left in the router");
+        assertGt(IERC20(via).balanceOf(account), 0.04 ether, "what the second pool did not take is the account's");
+    }
+
     function test_aGraduatedUsdgTokenInOneV4Path() public forked {
         _roundTrip(PONS_POOL, USDG_POOL_TOKEN, USDG, 0.02 ether, 0, _usdgV4());
     }

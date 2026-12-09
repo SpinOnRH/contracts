@@ -234,6 +234,19 @@ contract UpAdapterFork is Test, ThinPools {
         assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
     }
 
+    function test_usdgTheSecondConcentratedPoolDoesNotTakeGoesToTheAccount() public forked {
+        // The live wrapped ETH / USDG pool takes all the ETH; the token's own pool takes about 60 USDG of what came.
+        address token = _thinUpUsdgToken();
+        uint256 ethBefore = account.balance;
+        vm.prank(operator);
+        guard.trade(account, up, _params(true, true, token, 200, true, 0.1 ether, 1));
+        assertEq(ethBefore - account.balance, 0.1005 ether, "the first pool took all the ETH (and the fee of 0.5% was paid)");
+        assertGt(IERC20(token).balanceOf(account), 0.015 ether, "the second pool's tokens came");
+        assertEq(IERC20(USDG).balanceOf(CL_ROUTER), 0, "no USDG is left in the router");
+        assertGt(IERC20(USDG).balanceOf(account), 60e6, "what the second pool did not take is the account's");
+        assertEq(CL_ROUTER.balance, 0);
+    }
+
     function test_v2PoolBuysAndSells() public forked {
         _roundTrip(false, UP, 0, false);
     }

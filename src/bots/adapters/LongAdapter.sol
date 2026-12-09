@@ -276,10 +276,15 @@ contract LongAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
     }
 
     /// V3 from wrapped ETH to the pair token, kept in the router; then V4 spends all of it on the token.
-    /// The wrapped ETH the V3 pools did not take goes back to the account as ETH.
+    /// The wrapped ETH the V3 pools did not take goes back to the account as ETH, and with a hop
+    /// through `via`, the `via` token its second pool did not take goes to the account.
     function _v3ThenPoolBuy(address account, Params memory p, Market memory m) internal view returns (bytes memory) {
-        bytes memory commands = abi.encodePacked(WRAP_ETH, V3_SWAP_EXACT_IN, V4_SWAP, UNWRAP_WETH);
-        bytes[] memory inputs = new bytes[](4);
+        // A hop through `via` is two V3 pools: the `via` token the second one did not take is swept too.
+        bool viaHop = p.hop.via != address(0);
+        bytes memory commands = viaHop
+            ? abi.encodePacked(WRAP_ETH, V3_SWAP_EXACT_IN, V4_SWAP, UNWRAP_WETH, SWEEP)
+            : abi.encodePacked(WRAP_ETH, V3_SWAP_EXACT_IN, V4_SWAP, UNWRAP_WETH);
+        bytes[] memory inputs = new bytes[](viaHop ? 5 : 4);
         inputs[0] = abi.encode(ADDRESS_THIS, p.amountIn);
         inputs[1] = abi.encode(ADDRESS_THIS, p.amountIn, uint256(0), _v3Path(p.hop, m.pair, true), false, new uint256[](0));
         PathKey[] memory path = new PathKey[](1);
@@ -290,6 +295,7 @@ contract LongAdapter is IVenueAdapter, AdminWithdrawable, HookListUser {
         a[2] = abi.encode(p.token, p.minOut);
         inputs[2] = abi.encode(abi.encodePacked(SETTLE, SWAP_EXACT_IN, TAKE_ALL), a);
         inputs[3] = abi.encode(account, uint256(0));
+        if (viaHop) inputs[4] = abi.encode(p.hop.via, account, uint256(0));
         return abi.encodeCall(IUniversalRouterLong.execute, (commands, inputs, block.timestamp));
     }
 

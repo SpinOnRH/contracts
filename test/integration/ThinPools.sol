@@ -193,6 +193,70 @@ abstract contract ThinPools is Test {
         THIN_V3.mint(IThinPoolsV3.MintParams(b0, b1, THIN_V3_FEE, -887_220, 887_220, amount0, amount1, 0, 0, address(this), block.timestamp));
     }
 
+    /// The range around 3,000 USDG a token, and what goes in it, for a pool of `token` (18 decimals) and USDG.
+    function _thinUsdgRange(address token)
+        private
+        pure
+        returns (address t0, address t1, uint160 price, int24 low, int24 high, uint256 amount0, uint256 amount1)
+    {
+        return token < THIN_USDG
+            ? (token, THIN_USDG, THIN_USDG_PRICE, THIN_USDG_LOW, THIN_USDG_HIGH, uint256(0.02 ether), uint256(60e6))
+            : (
+                THIN_USDG,
+                token,
+                uint160((uint256(1) << 192) / THIN_USDG_PRICE),
+                -THIN_USDG_HIGH,
+                -THIN_USDG_LOW,
+                uint256(60e6),
+                uint256(0.02 ether)
+            );
+    }
+
+    /// A new token / USDG on V3 at 3,000 USDG a token, with about 60 USDG of the token to buy in a narrow
+    /// range. A buy through the live wrapped ETH / USDG pool and then this one brings more USDG than it takes.
+    function _thinV3UsdgToken() internal returns (address token) {
+        token = address(new ThinPoolsToken());
+        deal(THIN_USDG, address(this), 1_000e6);
+        _thinCall(token, abi.encodeWithSignature("approve(address,uint256)", address(THIN_V3), type(uint256).max));
+        _thinCall(THIN_USDG, abi.encodeWithSignature("approve(address,uint256)", address(THIN_V3), type(uint256).max));
+        (address t0, address t1, uint160 price, int24 low, int24 high, uint256 amount0, uint256 amount1) = _thinUsdgRange(token);
+        THIN_V3.createAndInitializePoolIfNecessary(t0, t1, THIN_V3_FEE, price);
+        THIN_V3.mint(IThinPoolsV3.MintParams(t0, t1, THIN_V3_FEE, low, high, amount0, amount1, 0, 0, address(this), block.timestamp));
+    }
+
+    /// The same on UP's concentrated pools (tick spacing 200).
+    function _thinUpUsdgToken() internal returns (address token) {
+        token = address(new ThinPoolsToken());
+        deal(THIN_USDG, address(this), 1_000e6);
+        _thinCall(token, abi.encodeWithSignature("approve(address,uint256)", address(THIN_UP), type(uint256).max));
+        _thinCall(THIN_USDG, abi.encodeWithSignature("approve(address,uint256)", address(THIN_UP), type(uint256).max));
+        (address t0, address t1, uint160 price, int24 low, int24 high, uint256 amount0, uint256 amount1) = _thinUsdgRange(token);
+        THIN_UP.mint(IThinPoolsUp.MintParams(t0, t1, 200, low, high, amount0, amount1, 0, 0, address(this), block.timestamp, price));
+    }
+
+    /// Wrapped ETH / a new token on V3 at a price of 1 over the full range, with 0.9 of each; and that token /
+    /// USDG on V3 with about 0.02 of the token's worth of USDG to buy in a narrow range. A buy of 0.1 ETH
+    /// through both: the first pool takes all of it, and the second takes about a quarter of what came.
+    function _thinV3ViaThenThinUsdg() internal returns (address via) {
+        via = address(new ThinPoolsToken());
+        vm.deal(address(this), address(this).balance + 1 ether);
+        IThinPoolsWeth(THIN_WETH).deposit{value: 1 ether}();
+        deal(THIN_USDG, address(this), 1_000e6);
+        _thinCall(via, abi.encodeWithSignature("approve(address,uint256)", address(THIN_V3), type(uint256).max));
+        _thinCall(THIN_WETH, abi.encodeWithSignature("approve(address,uint256)", address(THIN_V3), type(uint256).max));
+        _thinCall(THIN_USDG, abi.encodeWithSignature("approve(address,uint256)", address(THIN_V3), type(uint256).max));
+
+        (address a0, address a1) = via < THIN_WETH ? (via, THIN_WETH) : (THIN_WETH, via);
+        THIN_V3.createAndInitializePoolIfNecessary(a0, a1, THIN_V3_FEE, THIN_PRICE_ONE);
+        THIN_V3.mint(
+            IThinPoolsV3.MintParams(a0, a1, THIN_V3_FEE, -887_220, 887_220, 0.9 ether, 0.9 ether, 0, 0, address(this), block.timestamp)
+        );
+
+        (address t0, address t1, uint160 price, int24 low, int24 high, uint256 amount0, uint256 amount1) = _thinUsdgRange(via);
+        THIN_V3.createAndInitializePoolIfNecessary(t0, t1, THIN_V3_FEE, price);
+        THIN_V3.mint(IThinPoolsV3.MintParams(t0, t1, THIN_V3_FEE, low, high, amount0, amount1, 0, 0, address(this), block.timestamp));
+    }
+
     /// Wrapped ETH / a new token on UP's concentrated pools at a price of 1, with about 0.02 of each in a narrow range.
     function _thinUpWethToken(int24 tickSpacing) internal returns (address token) {
         token = address(new ThinPoolsToken());

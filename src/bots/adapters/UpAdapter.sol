@@ -38,6 +38,7 @@ interface IUpClRouter {
 
     function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut);
     function unwrapWETH9(uint256 amountMinimum, address recipient) external payable;
+    function sweepToken(address token, uint256 amountMinimum, address recipient) external payable;
     function multicall(bytes[] calldata data) external payable returns (bytes[] memory results);
 }
 
@@ -136,14 +137,18 @@ contract UpAdapter is IVenueAdapter, AdminWithdrawable {
             bytes memory path = p.via == address(0)
                 ? abi.encodePacked(weth, p.tickSpacing, p.token)
                 : abi.encodePacked(weth, p.viaTickSpacing, p.via, p.tickSpacing, p.token);
-            calls = new Call[](1);
-            calls[0] = Call(
-                clRouter,
-                p.amountIn,
-                abi.encodeCall(
-                    IUpClRouter.exactInput, (IUpClRouter.ExactInputParams(path, account, block.timestamp, p.amountIn, p.minOut))
-                )
+            bytes memory buy = abi.encodeCall(
+                IUpClRouter.exactInput, (IUpClRouter.ExactInputParams(path, account, block.timestamp, p.amountIn, p.minOut))
             );
+            if (p.via != address(0)) {
+                // The `via` tokens the second pool did not take go to the account.
+                bytes[] memory buySteps = new bytes[](2);
+                buySteps[0] = buy;
+                buySteps[1] = abi.encodeCall(IUpClRouter.sweepToken, (p.via, 0, account));
+                buy = abi.encodeCall(IUpClRouter.multicall, (buySteps));
+            }
+            calls = new Call[](1);
+            calls[0] = Call(clRouter, p.amountIn, buy);
             return calls;
         }
         bytes memory sellPath = p.via == address(0)

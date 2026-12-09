@@ -228,6 +228,20 @@ contract LongFork is Test, ThinPools {
         assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "no wrapped ETH is left in the router");
     }
 
+    function test_theViaTokenASecondV3PoolDoesNotTakeGoesToTheAccount() public forked {
+        // The first V3 pool takes all the ETH; the second takes about a quarter of the via token that came.
+        address via = _thinV3ViaThenThinUsdg();
+        uint256 ethBefore = account.balance;
+        vm.prank(operator);
+        guard.trade(
+            account, long, _params(true, USDG_LONG, 0.1 ether, 1, LongAdapter.Hop(false, via, THIN_V3_FEE, 0, address(0), THIN_V3_FEE, 0, address(0)))
+        );
+        assertEq(ethBefore - account.balance, 0.1005 ether, "the first pool took all the ETH (and the fee of 0.5% was paid)");
+        assertGt(IERC20(USDG_LONG).balanceOf(account), 0, "the token came");
+        assertEq(IERC20(via).balanceOf(UNIVERSAL_ROUTER), 0, "none of the via token is left in the router");
+        assertGt(IERC20(via).balanceOf(account), 0.04 ether, "what the second pool did not take is the account's");
+    }
+
     function test_theMarketIsDopplers() public forked {
         LongAdapter.Market memory m = long.market(SPCX_LONG);
         assertEq(m.pair, SPCX);

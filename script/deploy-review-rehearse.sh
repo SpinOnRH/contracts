@@ -89,11 +89,11 @@ echo "  ok: a run after --retire sends nothing"
 
 step "7. script/safe.ts finds each new contract's role (its dry run of the move)"
 SAFE_SIGNER_KEY="$COSIGNER_KEY" node --import tsx script/safe.ts move --chain robinhood > "$TMP/move.txt"
-for name in SpinBotGuardV2 UniswapAdapter FoboAdapter LongAdapter PairLaunchAdapter CallputAdapter HyperliquidAdapter AtlasAdapter SpinPositions \
+for name in SpinBotGuardV2 UniswapAdapter UpAdapter FoboAdapter LongAdapter PairLaunchAdapter CallputAdapter HyperliquidAdapter AtlasAdapter SpinPositions \
   positions.steakhouse positions.spark positions.uniswap-v3 positions.fables positions.up-weth positions.nvda positions.gld positions.coin positions.ausd; do
   grep -qE "^    $name\.setAdmin\(Safe\): to send" "$TMP/move.txt" || { cat "$TMP/move.txt"; fail "the move does not name $name"; }
 done
 if grep -q "NOT MOVED" "$TMP/move.txt"; then cat "$TMP/move.txt"; fail "a role cannot move"; fi
-echo "  ok: the move names the new guard, the 7 adapters, SpinPositions and its 9 venues ($(grep -c 'to send' "$TMP/move.txt") calls in all)"
+echo "  ok: the move names the new guard, the 8 adapters, SpinPositions and its 9 venues ($(grep -c 'to send' "$TMP/move.txt") calls in all)"
 
 printf '\nThe rehearsal passed.\n'

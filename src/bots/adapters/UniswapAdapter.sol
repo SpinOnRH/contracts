@@ -186,8 +186,10 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
     }
 
     function _v3(address account, Params memory p) private view returns (bytes memory) {
-        bytes memory commands = new bytes(p.buy ? 3 : 2);
-        bytes[] memory inputs = new bytes[](p.buy ? 3 : 2);
+        // A buy through `via` has one more step: the `via` token its second pool did not take.
+        uint256 steps = p.buy ? (p.via == address(0) ? 3 : 4) : 2;
+        bytes memory commands = new bytes(steps);
+        bytes[] memory inputs = new bytes[](steps);
         if (p.buy) {
             bytes memory path = p.via == address(0)
                 ? abi.encodePacked(weth, p.fee, p.token)
@@ -199,6 +201,11 @@ contract UniswapAdapter is IVenueAdapter, Withdrawable, HookListUser {
             inputs[0] = abi.encode(ADDRESS_THIS, p.amountIn);
             inputs[1] = abi.encode(account, p.amountIn, p.minOut, path, false, new uint256[](0));
             inputs[2] = abi.encode(account, uint256(0));
+            if (p.via != address(0)) {
+                // The `via` tokens the second pool did not take go to the account.
+                commands[3] = bytes1(SWEEP);
+                inputs[3] = abi.encode(p.via, account, uint256(0));
+            }
         } else {
             bytes memory path = p.via == address(0)
                 ? abi.encodePacked(p.token, p.fee, weth)

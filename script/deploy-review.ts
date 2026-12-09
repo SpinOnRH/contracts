@@ -2,7 +2,7 @@
  * The deployments that follow the December 2026 review, on Robinhood Chain mainnet (4663):
  *
  *   1. the creator vault's implementation, set on SpinnerCreatorVaults;
- *   2. UniswapAdapter, FoboAdapter, LongAdapter and PairLaunchAdapter;
+ *   2. UniswapAdapter, UpAdapter, FoboAdapter, LongAdapter and PairLaunchAdapter;
  *   3. CallputAdapter (with the new UniswapAdapter), HyperliquidAdapter and AtlasAdapter, each with
  *      the settings of the adapter it replaces;
  *   4. SpinBotGuardV2, with the deployed guard as its predecessor and the deployed guard's
@@ -78,6 +78,9 @@ const M = {
   ponsEscrow: "0xd3AFEB2a57f70eF218Aa82451c51B2fb0416Ac9e",
   torchFactory: "0x7891eA889899928aFE637e4Cca8106188427776a",
   torchRouter: "0x340278A0eF7c7e83418771504871619453bd0fA6",
+  upRouter: "0xf5198743240fAC98db71868F34c70139b1eb0474",
+  upFactory: "0xFA5429AEBa338BEa2BFcc1b9a889862Ee395bc28",
+  upClRouter: "0xC062b870E813fcA720f1e002c234369Ab3aB9415",
   universalRouter: "0x8876789976dEcBfCbBbe364623C63652db8C0904",
   permit2: "0x000000000022D473030F116dDEE9F6B43aC78BA3",
   weth: "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73",
@@ -250,6 +253,7 @@ const A = {
   vaults: artifact("SpinnerCreatorVaults"),
   vault: artifact("SpinnerCreatorVaults", "SpinnerCreatorVault"),
   uniswap: artifact("UniswapAdapter"),
+  up: artifact("UpAdapter"),
   fobo: artifact("FoboAdapter"),
   long: artifact("LongAdapter"),
   pair: artifact("PairLaunchAdapter"),
@@ -285,7 +289,7 @@ const treasuryOf = async (label: string, a: Address | undefined, abi: Abi) =>
   adminCall(label, a, abi, "setTreasury", [TREASURY], async () => same(await read(a!, abi, "treasury"), TREASURY));
 
 if (step("adapters") || step("guard")) {
-  console.log("\n2. The adapters that trade through the Universal Router");
+  console.log("\n2. The adapters that trade through the Universal Router, and UP's");
   const uniswap = await replaceMain("UniswapAdapter", A.uniswap, () => [M.universalRouter, M.permit2, M.weth, M.ponsFactory, M.ponsHook, deployer.address, HOOK_LIST]);
   const fobo = await replaceMain("FoboAdapter", A.fobo, () => [M.universalRouter, M.permit2, M.weth, M.foboHook, HOOK_LIST]);
   const long = await replaceMain("LongAdapter", A.long, () => [M.universalRouter, M.permit2, M.weth, M.dopplerAirlock, M.dopplerInitializer, HOOK_LIST, DOPPLER_HOOKS]);
@@ -295,6 +299,10 @@ if (step("adapters") || step("guard")) {
     if (a && !same(await read(a, abi, "hookList"), HOOK_LIST)) throw new Error(`${name} reads another HookList`);
     fresh.push({ name, address: a, earlier: main.replaced?.[name] ?? [] });
   }
+  // UP's own routers, and no hook list: a buy through two concentrated pools sweeps the middle token (the review's N-01).
+  const up = await replaceMain("UpAdapter", A.up, () => [M.upRouter, M.upFactory, M.upClRouter, M.weth]);
+  await treasuryOf("UpAdapter", up, A.up.abi);
+  fresh.push({ name: "UpAdapter", address: up, earlier: main.replaced?.UpAdapter ?? [] });
 
   console.log("\n3. CallputAdapter, HyperliquidAdapter and AtlasAdapter");
   const claims = need("CallputClaims");
@@ -436,7 +444,7 @@ if (step("guard")) {
     if (!(await read(GUARD, A.guard.abi, "isOperator", [operator]))) throw new Error(`${operator} is no operator of the deployed guard`);
     await adminCall("SpinBotGuardV2", v2, abi, "setOperator", [operator, true], async () => Boolean(await read(v2!, abi, "isOperator", [operator])));
   }
-  const kept = ["PonsAdapter", "UpAdapter", "PonsLaunchAdapter", "TorchLaunchAdapter"].map((name) => ({ name, address: need(name) as Address | undefined }));
+  const kept = ["PonsAdapter", "PonsLaunchAdapter", "TorchLaunchAdapter"].map((name) => ({ name, address: need(name) as Address | undefined }));
   for (const venue of [...kept, ...fresh])
     await adminCall(`SpinBotGuardV2 (${venue.name})`, venue.address && v2, abi, "addVenue", [venue.address], async () => Boolean(await read(v2!, abi, "isVenue", [venue.address])));
 
@@ -482,7 +490,7 @@ if (step("positions")) {
 }
 
 console.log("\nThe addresses");
-for (const key of ["SpinBotGuardV2", "SpinnerCreatorVault", "UniswapAdapter", "FoboAdapter", "LongAdapter", "PairLaunchAdapter", "CallputAdapter"]) console.log(`  ${key.padEnd(20)} ${main.contracts[key] ?? "-"}`);
+for (const key of ["SpinBotGuardV2", "SpinnerCreatorVault", "UniswapAdapter", "UpAdapter", "FoboAdapter", "LongAdapter", "PairLaunchAdapter", "CallputAdapter"]) console.log(`  ${key.padEnd(20)} ${main.contracts[key] ?? "-"}`);
 console.log(`  ${"HyperliquidAdapter".padEnd(20)} ${String(perps.HyperliquidAdapter ?? "-")}`);
 console.log(`  ${"AtlasAdapter".padEnd(20)} ${String(atlas.AtlasAdapter ?? "-")}`);
 console.log(`  ${"SpinPositions".padEnd(20)} ${positions.spinPositions ?? "-"}`);

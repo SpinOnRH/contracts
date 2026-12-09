@@ -424,6 +424,18 @@ contract UniswapAdapterFork is Test, ThinPools {
         assertEq(IERC20(WETH).balanceOf(account), 0, "and it came back as ETH");
     }
 
+    function test_usdgTheSecondPoolDoesNotTakeGoesToTheAccount() public forked {
+        // The live wrapped ETH / USDG pool takes all the ETH; the token's own pool takes about 60 USDG of what came.
+        address token = _thinV3UsdgToken();
+        uint256 ethBefore = account.balance;
+        _trade(_v3ViaUsdg(token, THIN_V3_FEE), true, 0.1 ether);
+        assertEq(ethBefore - account.balance, 0.1005 ether, "the first pool took all the ETH (and the fee of 0.5% was paid)");
+        assertGt(IERC20(token).balanceOf(account), 0.015 ether, "the second pool's tokens came");
+        assertEq(IERC20(USDG).balanceOf(UNIVERSAL_ROUTER), 0, "no USDG is left in the router");
+        // Most of the USDG of 0.1 ETH: what the second pool did not take.
+        assertGt(IERC20(USDG).balanceOf(account), 60e6, "it is the account's");
+    }
+
     function test_ethAV4PoolDoesNotTakeGoesBackToTheAccount() public forked {
         address token = _thinV4EthToken();
         uint256 ethBefore = account.balance;

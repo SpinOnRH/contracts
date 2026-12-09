@@ -236,6 +236,21 @@ contract FoboFork is Test, ThinPools {
         assertEq(IERC20(WETH).balanceOf(UNIVERSAL_ROUTER), 0, "no wrapped ETH is left in the router");
     }
 
+    function test_theViaTokenASecondV3PoolDoesNotTakeGoesToTheAccount() public forked {
+        // The first V3 pool takes all the ETH; the second takes about a quarter of the via token that came.
+        FoboAdapter.Hop memory h;
+        h.via = _thinV3ViaThenThinUsdg();
+        h.viaFee = THIN_V3_FEE;
+        h.fee = THIN_V3_FEE;
+        uint256 ethBefore = account.balance;
+        (bool ok,) = _trade(_params(HMM, USDG, h, true, 0.1 ether, 1), TWO_POOLS_GAS);
+        assertTrue(ok, "the buy goes through");
+        assertEq(ethBefore - account.balance, 0.1005 ether, "the first pool took all the ETH (and the fee of 0.5% was paid)");
+        assertGt(IERC20(HMM).balanceOf(account), 0, "the token came");
+        assertEq(IERC20(h.via).balanceOf(UNIVERSAL_ROUTER), 0, "none of the via token is left in the router");
+        assertGt(IERC20(h.via).balanceOf(account), 0.04 ether, "what the second pool did not take is the account's");
+    }
+
     function test_onlyAPoolFoboHookMadeForTheTokenIsTraded() public forked {
         // The wrong pair, a token fobo did not launch, wrapped ETH as a pair: no such fobo pool.
         vm.expectRevert(FoboAdapter.NotFoboToken.selector);

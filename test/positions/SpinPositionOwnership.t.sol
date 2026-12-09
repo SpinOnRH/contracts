@@ -27,6 +27,45 @@ contract Collection {
     }
 }
 
+/// A token contract whose `ownerOf` uses all the gas it is given.
+contract GasBurner {
+    function ownerOf(uint256) external view returns (address) {
+        uint256 i;
+        while (gasleft() > 0) i++;
+        return address(uint160(i));
+    }
+}
+
+/// Token contracts whose `ownerOf` answers with something that is not one address.
+contract WrongAnswers {
+    address immutable realOwner;
+
+    constructor(address realOwner_) {
+        realOwner = realOwner_;
+    }
+
+    fallback() external {
+        uint256 id = abi.decode(msg.data[4:], (uint256));
+        address owner = realOwner;
+        assembly {
+            // Token 1: one byte. Token 2: a word that is no address. Token 3: nothing. Token 4: a megabyte.
+            // Token 5: its owner, and more bytes after it.
+            switch id
+            case 1 { return(0, 1) }
+            case 2 {
+                mstore(0, not(0))
+                return(0, 32)
+            }
+            case 3 { return(0, 0) }
+            case 4 { return(0, 1048576) }
+            default {
+                mstore(0, owner)
+                return(0, 96)
+            }
+        }
+    }
+}
+
 /// An ERC-6551 registry, as far as the positions read it: one address per implementation, salt, chain, collection and token.
 contract Registry is IERC6551RegistryView {
     function account(address implementation, bytes32 salt, uint256 chainId, address tokenContract, uint256 tokenId)
@@ -367,6 +406,67 @@ contract SpinPositionOwnershipTest is Test {
         spinners.set(ID, fake, true);
         assertEq(positions.rootHolder(address(spinners), ID), fake);
         assertEq(positions.rootHolder(address(spinners), 999), address(0), "no token: no holder");
+    }
+
+    /// Puts Spinner `id` in the Tokenbound account of `token` number `tokenId`.
+    function _nest(uint256 id, address token, uint256 tokenId) internal {
+        spinners.set(id, _account(token, tokenId), true);
+    }
+
+    function test_aTokenWhoseOwnerOfUsesAllItsGasHasNoRootHolder() public {
+        // The holder keeps their Spinner in the account of a token of their own, whose contract burns gas.
+        _nest(ID, address(new GasBurner()), 1);
+        uint256 gasBefore = gasleft();
+        address root = positions.rootHolder(address(spinners), ID);
+        uint256 used = gasBefore - gasleft();
+        assertEq(root, address(0), "no holder");
+        assertLt(used, 130_000, "one capped call, and little more");
+        assertGt(used, 100_000, "the call got its whole allowance");
+        // Operators are off, and the account's own way out does not ask.
+        assertEq(_reason(MorphoVaultAdapter.Action.In, 100 * E6), SpinPosition.NotEnabled.selector);
+        vm.prank(account);
+        position.withdraw(address(0), 1e18, "");
+        assertEq(usdg.balanceOf(account), 1_000 * E6);
+    }
+
+    function test_anOwnerOfThatDoesNotAnswerWithOneAddressHasNoRootHolder() public {
+        WrongAnswers odd = new WrongAnswers(holder);
+        for (uint256 tokenId = 1; tokenId <= 4; tokenId++) {
+            _nest(ID, address(odd), tokenId);
+            uint256 gasBefore = gasleft();
+            assertEq(positions.rootHolder(address(spinners), ID), address(0), "no holder");
+            assertLt(gasBefore - gasleft(), 130_000, "a long answer is not copied");
+        }
+        // An answer that starts with one address is that address, whatever follows it.
+        _nest(ID, address(odd), 5);
+        assertEq(positions.rootHolder(address(spinners), ID), holder);
+    }
+
+    function test_aBatchRunsTheJobsAfterOneWhoseOwnerOfUsesAllItsGas() public {
+        // A second holder's position, with nothing wrong.
+        address honest = makeAddr("honest");
+        spinners.set(8, honest, true);
+        SpinPosition other = positions.create(8);
+        vm.prank(_account(address(spinners), 8));
+        other.configure(STABLE, uint64(block.timestamp + 30 days), type(uint256).max);
+        usdg.mint(address(other), 1_000 * E6);
+        vm.deal(address(other), 0.002 ether);
+
+        // The first position's Spinner moves into the account of a token whose contract burns gas.
+        _nest(ID, address(new GasBurner()), 1);
+        SpinPositions.Job[] memory jobs = new SpinPositions.Job[](2);
+        jobs[0] = SpinPositions.Job(ID, SpinPosition.Kind.Manage, address(stable), abi.encode(MorphoVaultAdapter.Action.In, 100 * E6));
+        jobs[1] = SpinPositions.Job(8, SpinPosition.Kind.Manage, address(stable), abi.encode(MorphoVaultAdapter.Action.In, 100 * E6));
+        vm.prank(operator);
+        uint256 gasBefore = gasleft();
+        // The gas limit that the same batch ran out of before the limit on `ownerOf`.
+        bool[] memory ok = positions.run{gas: 1_000_000}(jobs);
+        uint256 used = gasBefore - gasleft();
+        assertFalse(ok[0], "the job of the Spinner with no holder is skipped");
+        assertTrue(ok[1], "and the next job runs");
+        assertEq(other.venue(), address(stable));
+        // The skipped job cost two capped calls (the job, and its charge), not the batch.
+        assertLt(used, 700_000);
     }
 
     function test_aSpinnerWhoseOwnershipLeavesThisChainHasNoRootHolder() public {
