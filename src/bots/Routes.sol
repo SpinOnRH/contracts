@@ -32,13 +32,20 @@ library Routes {
         int24 viaTickSpacing,
         address viaHooks
     ) internal pure returns (bytes32) {
-        return keccak256(abi.encode("spin.route.uniswap", v4, fee, tickSpacing, hooks, via, viaFee, viaTickSpacing, viaHooks));
+        return keccak256(
+            abi.encode("spin.route.uniswap", v4, fee, tickSpacing, hooks, via, viaFee, viaTickSpacing, viaHooks)
+        );
     }
 
     /// A Pons, Torch, Long or fobo token paired with another token: its launchpad (`PONS`, `TORCH`, `LONG`, `FOBO`) and the
     /// Uniswap path between native ETH and the pair token (`hop`, as `uniswap` names it).
     function pair(bytes32 launchpad, bytes32 hop) internal pure returns (bytes32) {
         return keccak256(abi.encode("spin.route.pair", launchpad, hop));
+    }
+
+    /// A Book's token on one Trader Book factory: its raise, its own pool and its redemption.
+    function book(address factory, uint256 bookId) internal pure returns (bytes32) {
+        return keccak256(abi.encode("spin.route.book", factory, bookId));
     }
 
     /// An UP path between native ETH and a token (the fields as in UpAdapter.Params).
