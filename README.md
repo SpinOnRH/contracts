@@ -115,6 +115,17 @@ npm run sign:whitelist -- <spinners address> <list.csv> [out.json]
 
 After a deploy, the scripts print the addresses to copy into the app's and the worker's settings.
 
+## BooksAdapter
+
+`script/deploy-books.ts` (`npm run deploy:books`) deploys BooksAdapter for one Trader Book factory
+on Robinhood Chain, sets its treasury, and gives its admin role to the admin of SpinBotGuardV2. It
+then prints the proposal that adds the adapter as a venue of SpinBotGuardV2 (`script/safe.ts`); it
+is not added to the first guard. `bash script/deploy-books-rehearse.sh` runs the whole of it on a
+local fork with keys of its own.
+
+The adapter's suite, `test/integration/BooksAdapterFork.t.sol`, runs through SpinBotGuardV2 at a
+pinned block: its RPC must serve that block's state.
+
 ## The deployments after the December 2026 review
 
 `script/deploy-review.ts` deploys, on Robinhood Chain: the creator vault's implementation; UniswapAdapter,
