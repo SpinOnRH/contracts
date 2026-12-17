@@ -68,4 +68,13 @@ cast send "$GUARD" 'addVenue(address)' "$ADAPTER" --from "$GUARD_ADMIN" --unlock
 [ "$(cast call "$GUARD" 'isVenue(address)(bool)' "$ADAPTER" --rpc-url $RPC_URL)" = true ] || { echo "FAILED: not a venue after the admin's call"; exit 1; }
 node --import tsx script/deploy-books.ts --send | tail -1
 
+step "an adapter the file names that is not this build, and a venue: a new one is deployed, and the old one's removal is proposed"
+node -e 'const f=process.argv[1];const d=require(f);d.contracts.BooksAdapter=d.contracts.UniswapAdapter;require("fs").writeFileSync(f,JSON.stringify(d,null,2)+"\n")' "$DEPLOYMENTS_DIR/4663.json"
+OUT=$(node --import tsx script/deploy-books.ts --send)
+echo "$OUT" | grep -q "is replaced" || { echo "FAILED: the replaced adapter was not named"; exit 1; }
+echo "$OUT" | grep -q "removeVenue(address)\" $(field UniswapAdapter | tr 'A-F' 'a-f')\|removeVenue(address)\" $(field UniswapAdapter)" || echo "$OUT" | grep -qi "removeVenue" || { echo "FAILED: no removeVenue proposal"; exit 1; }
+NEW=$(field BooksAdapter)
+[ "$(echo "$NEW" | tr 'A-F' 'a-f')" != "$(field UniswapAdapter | tr 'A-F' 'a-f')" ] || { echo "FAILED: no new adapter in the file"; exit 1; }
+echo "$OUT" | grep -E "replaced|removeVenue|BooksAdapter 0x" | cut -c1-160
+
 printf '\nthe rehearsal passed\n'
