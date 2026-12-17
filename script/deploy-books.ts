@@ -85,6 +85,12 @@ const artifact = (file: string) => {
     abi: a.abi as Abi,
     bytecode: a.bytecode.object as Hex,
     deployed: a.deployedBytecode.object as Hex,
+    immutables: Object.values(
+      (a.deployedBytecode.immutableReferences ?? {}) as Record<
+        string,
+        { start: number; length: number }[]
+      >,
+    ).flat(),
   };
 };
 const B = artifact("BooksAdapter.sol");
@@ -162,8 +168,29 @@ for (const [name, address] of [
 const guardAdmin = (await read(guard, G.abi, "admin")) as Address;
 const known = deployment.contracts.BooksAdapter;
 const code = known && (await client.getCode({ address: known }));
-// The same build: the code but for its immutable values, which differ in length nowhere.
-const kept = Boolean(code && code.length === B.deployed.length);
+/** Runtime code with its immutable values zeroed: the same build has the same bytes. */
+const masked = (hex: string) => {
+  const bytes = Buffer.from(hex.slice(2), "hex");
+  for (const { start, length } of B.immutables)
+    bytes.fill(0, start, start + length);
+  return bytes.toString("hex");
+};
+// Kept only when it is this build, on this script's factory, UniswapAdapter, V3 factory and pool manager.
+const kept = Boolean(
+  known &&
+  code &&
+  code.length === B.deployed.length &&
+  masked(code) === masked(B.deployed) &&
+  same(await read(known, B.abi, "factory"), BOOKS_FACTORY) &&
+  same(await read(known, B.abi, "uniswap"), uniswap) &&
+  same(await read(known, B.abi, "v3Factory"), V3_FACTORY) &&
+  same(await read(known, B.abi, "poolManager"), POOL_MANAGER),
+);
+/** An adapter the file names that is replaced, and still a venue: the admin removes it. */
+const replaced =
+  known && !kept && (await read(guard, G.abi, "isVenue", [known]))
+    ? known
+    : undefined;
 console.log(`chain ${chainId} via ${new URL(rpc).host}`);
 console.log(
   `deployer ${deployer.address}, ${formatEther(await client.getBalance({ address: deployer.address }))} ETH`,
@@ -175,6 +202,10 @@ console.log(
 console.log(
   `BooksAdapter: ${kept ? `${known} (kept)` : `new (the factory, UniswapAdapter ${uniswap}, the V3 factory ${V3_FACTORY}, the V4 pool manager ${POOL_MANAGER})`}`,
 );
+if (replaced)
+  console.log(
+    `the earlier BooksAdapter ${replaced} is not this build or not on these contracts, and is a venue of SpinBotGuardV2: it is replaced`,
+  );
 if (!sending) {
   console.log(
     "A dry run: nothing sent. Add --send to deploy BooksAdapter, set its treasury and give its admin role to the guard's admin.",
@@ -201,10 +232,11 @@ if (!kept) {
   );
 }
 const admin = (await read(adapter!, B.abi, "admin")) as Address;
-if (!same(await read(adapter!, B.abi, "treasury"), TREASURY)) {
+const treasury = (await read(adapter!, B.abi, "treasury")) as Address;
+if (!same(treasury, TREASURY)) {
   if (!same(admin, deployer.address))
     throw new Error(
-      `BooksAdapter's treasury is not set and its admin is ${admin}: that admin sets it`,
+      `BooksAdapter's treasury is ${treasury}, not ${TREASURY}, and its admin is ${admin}: that admin sets it, or this script's TREASURY changes`,
     );
   await call(adapter!, B.abi, "setTreasury", [TREASURY], "BooksAdapter");
 }
@@ -218,3 +250,11 @@ else
   console.log(
     `\nFor the guard's admin: npm run safe -- propose robinhood SpinBotGuardV2 "addVenue(address)" ${adapter}`,
   );
+if (replaced) {
+  if (same(guardAdmin, deployer.address))
+    await call(guard, G.abi, "removeVenue", [replaced], "SpinBotGuardV2");
+  else
+    console.log(
+      `For the guard's admin, once the worker uses ${adapter}: npm run safe -- propose robinhood SpinBotGuardV2 "removeVenue(address)" ${replaced}`,
+    );
+}
