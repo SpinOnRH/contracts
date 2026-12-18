@@ -19,7 +19,8 @@
     "CallputClaims": "0x17d50852a7a5826894126c847bec5715bea3dd66",
     "CallputAdapter": "0x94db66725ae6f0d6f24808f8367a8d273f7cf074",
     "SpinBotGuardV2": "0x70c16ad7ceb4c16826e6679793dec747100ae5f8",
-    "BooksAdapter": "0xbbb32f2fe6037905313eef580a3e2af1c5bc6471"
+    "BooksAdapter": "0xbbb32f2fe6037905313eef580a3e2af1c5bc6471",
+    "OrbioAdapter": "0xef79a28c6ba80c1f5b4076227f39c92f86d4d926"
   },
   "blocks": {
     "FeeSplitter": 102524389,
@@ -39,7 +40,8 @@
     "CallputClaims": 125237947,
     "CallputAdapter": 134024606,
     "SpinBotGuardV2": 134024697,
-    "BooksAdapter": 140248198
+    "BooksAdapter": 140248198,
+    "OrbioAdapter": 141059657
   },
   "operators": [
     "0xc7c9b132dadfA7c13a6cFcFd2F7Cd766f5E950E1",
