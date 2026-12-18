@@ -39,6 +39,7 @@ import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
 import { deployPositions, VENUES, type PositionsDeployment } from "./positions";
 
 import { ROOT, setting } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const address = (name: string, value: string) => {
   if (!isAddress(value)) throw new Error(`${name} is not an address`);
@@ -147,3 +148,4 @@ console.log(
 );
 console.log("The app's bots config, mainnet `positions`:");
 console.log(`  positions: "${d.spinPositions}",`);
+await verifyAfterDeploy([outFile]);

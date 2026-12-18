@@ -78,7 +78,9 @@ RPC_URL=https://rpc.testnet.chain.robinhood.com DEPLOYER_KEY=0x… npm run deplo
 | `RPC_URL`                                                                 | all scripts, fork tests                           | The chain's RPC. Mainnet scripts and fork tests need mainnet. Testnet scripts default to Robinhood's public testnet RPC. |
 | `DEPLOYER_KEY`                                                            | all deploy scripts                                | The deploying key. It becomes the admin of what it deploys.                                                              |
 | `DEPLOYER_PRIVATE_KEY`                                                    | `deploy:mainnet`, `deploy:fobo`, `deploy:callput` | Used when `DEPLOYER_KEY` is not set.                                                                                     |
-| `ETHERSCAN_API_KEY`                                                       | `forge verify-contract`                           | Etherscan V2 key. The scripts do not read it and do not verify contracts.                                                |
+| `ARBITRUM_RPC_URL`, `HYPEREVM_RPC_URL`                                    | `safe`, `verify`, deploy scripts                  | Arbitrum and HyperEVM RPCs (default: the public ones).                                                                   |
+| `NO_VERIFY`                                                               | deploy scripts                                    | Optional: `1` skips the source verification after a deploy.                                                              |
+| `ETHERSCAN_API_KEY`                                                       | `forge verify-contract`                           | Optional: an Etherscan V2 key. The scripts verify on Sourcify and do not read it.                                        |
 | `WHITELIST_SIGNER_KEY`                                                    | `deploy:mainnet`, `sign:whitelist`                | The whitelist signer. Its address is set on the collection.                                                              |
 | `WHITELIST_SUPPLY`, `DEV_MINT`                                            | `deploy:mainnet`                                  | Optional: whitelist mints in all (default 100), dev mint (default 50).                                                   |
 | `OPERATOR_MNEMONIC`, `SEND_LANES`                                         | deploy scripts (`script/operators.ts`)            | The senders' keys. Index 0 and up are the guard's operators.                                                             |
@@ -114,6 +116,23 @@ npm run sign:whitelist -- <spinners address> <list.csv> [out.json]
 ```
 
 After a deploy, the scripts print the addresses to copy into the app's and the worker's settings.
+
+### Source verification
+
+Every deployed contract's source is verified on [Sourcify](https://sourcify.dev), which Robinhood
+Chain's Blockscout and the other explorers read. Each deploy script verifies what it deployed after a
+deploy that sends (`script/verify.ts`; a failure is printed and does not stop the deploy). To check or
+verify all that `deployments/` names:
+
+```sh
+npm run verify -- --check                    # each contract's state on each chain
+npm run verify                               # verify what is not yet (from this checkout's source)
+```
+
+A contract is verified from the source and the optimizer settings of this checkout's build. A
+replaced version that is not verified yet is listed and left: verify it from a checkout of the
+commit it was deployed from (`git worktree add`, then `forge verify-contract <address>
+<path>:<Name> --chain <id> --verifier sourcify --compilation-profile <profile>`).
 
 ## BooksAdapter
 

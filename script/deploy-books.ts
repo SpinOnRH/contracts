@@ -29,6 +29,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { ROOT, setting, deployerKey } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
 
@@ -258,3 +259,4 @@ if (replaced) {
       `For the guard's admin, once the worker uses ${adapter}: npm run safe -- propose robinhood SpinBotGuardV2 "removeVenue(address)" ${replaced}`,
     );
 }
+await verifyAfterDeploy([outFile]);
