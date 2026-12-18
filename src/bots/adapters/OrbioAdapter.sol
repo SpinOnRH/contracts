@@ -15,10 +15,6 @@ interface IOrbioSpinnerAccount {
     function token() external view returns (uint256 chainId, address tokenContract, uint256 tokenId);
 }
 
-interface IOrbioV3Factory {
-    function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address);
-}
-
 interface IOrbioRouter {
     function execute(bytes calldata commands, bytes[] calldata inputs, uint256 deadline) external payable;
 }
@@ -40,8 +36,8 @@ interface IOrbioToken {
  *   exactly `usdgIn` of USDG to the account, and unwraps the wrapped ETH the swap did not use back
  *   to the account as ETH.
  * - `usdgIn` of USDG is approved to the exchange and spent by `buyAndActivate` for at least
- *   `minCreditOut` CREDIT, over at most `maxFills` asks. The approval is reset to zero in the same
- *   plan. USDG the asks did not take stays in the account.
+ *   `minCreditOut` CREDIT, over at most the exchange's `MAX_FILLS` asks. The approval is reset to
+ *   zero in the same plan. USDG the asks did not take stays in the account.
  * - The beneficiary is the Spinner's root holder, found as the guard finds it (`RootHolder`): the
  *   owner of the Spinner or, while that owner is a token-bound account, the owner of that account's
  *   token. It must be an address with no code, or an EIP-7702 delegation. No address comes from the
@@ -57,7 +53,6 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
         uint256 amountIn;
         uint256 usdgIn;
         uint256 minCreditOut;
-        uint256 maxFills;
     }
 
     /// The UniswapAdapter's Universal Router and wrapped ETH.
@@ -86,9 +81,7 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
 
     error NotAdmin();
     error NoTreasury();
-    error NoPool();
     error ZeroAmount();
-    error BadFills();
     error NotSpinner();
     error NoHolder();
     error HolderIsContract();
@@ -101,7 +94,6 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
         IOrbioExchange exchange_,
         address usdg_,
         uint24 usdgFee_,
-        IOrbioV3Factory v3Factory_,
         address collection_,
         IRootHolderRegistry registry_,
         address accountImplementation_,
@@ -109,7 +101,6 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
     ) {
         router = uniswap_.router();
         weth = uniswap_.weth();
-        if (v3Factory_.getPool(weth, usdg_, usdgFee_) == address(0)) revert NoPool();
         exchange = exchange_;
         usdg = usdg_;
         usdgFee = usdgFee_;
@@ -143,7 +134,6 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
 
     /// @notice The address whose ORBIO balance a top-up from `account` credits: its Spinner's root holder.
     function beneficiaryOf(address account) public view returns (address holder) {
-        if (account.code.length == 0) revert NotSpinner();
         (uint256 chainId, address tokenContract, uint256 tokenId) = IOrbioSpinnerAccount(account).token();
         if (chainId != block.chainid || tokenContract != collection) revert NotSpinner();
         if (registry.account(accountImplementation, bytes32(0), chainId, tokenContract, tokenId) != account) {
@@ -156,12 +146,8 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
 
     /// Whether `who`'s code is an EIP-7702 delegation (0xef0100 and an address): a wallet with a key.
     function _delegated(address who) private view returns (bool) {
-        if (who.code.length != 23) return false;
-        bytes memory code = new bytes(3);
-        assembly ("memory-safe") {
-            extcodecopy(who, add(code, 32), 0, 3)
-        }
-        return code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00;
+        bytes memory code = who.code;
+        return code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00;
     }
 
     function plan(address account, bytes calldata params)
@@ -171,7 +157,6 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
     {
         Params memory p = abi.decode(params, (Params));
         if (p.amountIn == 0 || p.usdgIn == 0 || p.minCreditOut == 0) revert ZeroAmount();
-        if (p.maxFills == 0 || p.maxFills > exchange.MAX_FILLS()) revert BadFills();
         bytes32 beneficiary = bytes32(uint256(uint160(beneficiaryOf(account))));
 
         bytes[] memory inputs = new bytes[](3);
@@ -194,7 +179,7 @@ contract OrbioAdapter is IVenueAdapter, Withdrawable {
         calls[2] = Call(
             address(exchange),
             0,
-            abi.encodeCall(IOrbioExchange.buyAndActivate, (p.usdgIn, p.minCreditOut, beneficiary, p.maxFills))
+            abi.encodeCall(IOrbioExchange.buyAndActivate, (p.usdgIn, p.minCreditOut, beneficiary, exchange.MAX_FILLS()))
         );
         calls[3] = Call(usdg, 0, abi.encodeCall(IOrbioToken.approve, (address(exchange), 0)));
         route = Route(address(0), bytes32(0), false);

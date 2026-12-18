@@ -160,6 +160,25 @@ const [guardCollection, registry, accountImplementation, routerNow, wethNow] =
     read(uniswap, U.abi, "router"),
     read(uniswap, U.abi, "weth"),
   ])) as Address[];
+// The pool the swap goes through, in the V3 factory of the router's pools: the adapter does not check it.
+const pool = (await read(
+  V3_FACTORY,
+  [
+    {
+      type: "function",
+      name: "getPool",
+      stateMutability: "view",
+      inputs: [{ type: "address" }, { type: "address" }, { type: "uint24" }],
+      outputs: [{ type: "address" }],
+    },
+  ] as const satisfies Abi,
+  "getPool",
+  [wethNow, USDG, USDG_FEE],
+)) as Address;
+if (/^0x0{40}$/i.test(pool))
+  throw new Error(
+    `no Uniswap V3 pool of wrapped ETH and USDG at the fee ${USDG_FEE}`,
+  );
 if (!same(guardCollection, collection))
   throw new Error(
     `SpinBotGuardV2's collection is ${guardCollection}, not the file's Spinners ${collection}`,
@@ -216,7 +235,6 @@ if (!kept) {
       EXCHANGE,
       USDG,
       USDG_FEE,
-      V3_FACTORY,
       collection,
       registry,
       accountImplementation,
