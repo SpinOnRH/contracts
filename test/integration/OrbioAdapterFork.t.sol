@@ -322,6 +322,11 @@ contract OrbioAdapterFork is Test {
         OtherAccount other = new OtherAccount();
         vm.expectRevert(OrbioAdapter.NotSpinner.selector);
         orbio.beneficiaryOf(address(other));
+        // An address with no code: the call to token() has no answer to decode, and reverts.
+        vm.expectRevert();
+        orbio.beneficiaryOf(makeAddr("no code"));
+        vm.expectRevert();
+        orbio.plan(makeAddr("no code"), _params(1, 1, 1));
         vm.expectRevert(OrbioAdapter.NotSpinner.selector);
         orbio.plan(address(other), _params(1, 1, 1));
 
