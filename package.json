@@ -22,6 +22,7 @@
     "deploy:perps": "node --import tsx script/deploy-perps.ts",
     "deploy:atlas": "node --import tsx script/deploy-atlas.ts",
     "deploy:books": "node --import tsx script/deploy-books.ts",
+    "deploy:orbio": "node --import tsx script/deploy-orbio.ts",
     "perps:run": "node --import tsx script/perps-run.ts",
     "safe": "node --import tsx script/safe.ts",
     "deploy:review": "node --import tsx script/deploy-review.ts"
