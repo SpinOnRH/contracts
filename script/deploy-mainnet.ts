@@ -47,6 +47,7 @@ import { manageOperators, operatorAddresses, operatorFloat } from "./operators";
 import { deployPositions, type PositionsDeployment } from "./positions";
 
 import { ROOT, setting, deployerKey } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
 
@@ -627,3 +628,4 @@ The app's mint config (4663): collection "${spinners}"
 HookList "${hookList}"
 The app's bots config (4663): guard "${guard}", creatorVaults "${vaults}", positions "${positions.spinPositions}",
   adapters { pons: "${pons}", up: "${up}", uniswap: "${uniswap}", ponsLaunch: "${ponsLaunch}", torchLaunch: "${torchLaunch}", pair: "${pair}", long: "${long}", fobo: "${fobo}" }`);
+await verifyAfterDeploy([outFile, positionsFile]);

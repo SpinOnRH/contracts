@@ -31,6 +31,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { ROOT, setting, deployerKey } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
 
@@ -263,3 +264,4 @@ if (!(await read(guard, G.abi, "isVenue", [adapter])))
 console.log(
   `done: CallputAdapter ${adapter} is a venue. Set it in the app's network settings (apps/worker/src/network.ts, options.adapter).`,
 );
+await verifyAfterDeploy([outFile]);

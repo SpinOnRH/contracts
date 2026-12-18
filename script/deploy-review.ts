@@ -63,6 +63,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { ROOT, deployerKey, setting } from "./env";
+import { verifyAfterDeploy } from "./verify";
 import { deployPositions, type PositionsDeployment } from "./positions";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
@@ -500,3 +501,4 @@ if (proposals.length) {
   for (const p of proposals) console.log(`  ${p}`);
 }
 console.log(sending ? "\ndone. Next: `npm run safe -- move` gives the new contracts' roles to the Safe." : "\nnothing sent (add --send)");
+if (sending) await verifyAfterDeploy([DIR]);

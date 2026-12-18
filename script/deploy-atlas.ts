@@ -38,6 +38,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { ROOT, deployerKey, setting } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
 const same = (a: unknown, b: unknown) => String(a).toLowerCase() === String(b).toLowerCase();
@@ -233,3 +234,4 @@ console.log("4. The adapter as a venue of the guard");
 await call(home, adapter ? GUARD : undefined, A.guard.abi, "addVenue", [adapter], async () => Boolean(await read(home, GUARD, A.guard.abi, "isVenue", [adapter])));
 if (sending) save();
 console.log(sending ? `done: ${FILE}` : "nothing sent (add --send)");
+if (sending) await verifyAfterDeploy([FILE]);

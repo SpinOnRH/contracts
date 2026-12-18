@@ -39,6 +39,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { manageOperators, operatorAddresses, operatorFloat } from "./operators";
 
 import { ROOT, setting } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const rpc = setting("RPC_URL", "https://rpc.testnet.chain.robinhood.com");
 const rawKey = setting("DEPLOYER_KEY");
@@ -274,3 +275,4 @@ if (
 
 save();
 console.log(`\nwrote ${outFile}`);
+await verifyAfterDeploy([outFile]);

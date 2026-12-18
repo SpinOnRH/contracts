@@ -35,6 +35,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { ROOT, deployerKey, setting } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
 const same = (a: unknown, b: unknown) => String(a).toLowerCase() === String(b).toLowerCase();
@@ -168,3 +169,4 @@ for (const old of (d.retired as Address[] | undefined) ?? [])
   await call(home, adapter ? GUARD : undefined, A.guard.abi, "removeVenue", [old], async () => !(await read(home, GUARD, A.guard.abi, "isVenue", [old])));
 if (sending) save();
 console.log(sending ? `done: ${FILE}` : "nothing sent (add --send)");
+if (sending) await verifyAfterDeploy([FILE]);

@@ -28,6 +28,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { ROOT, setting, deployerKey } from "./env";
+import { verifyAfterDeploy } from "./verify";
 
 const hex = (k: string) => (k.startsWith("0x") ? k : `0x${k}`) as Hex;
 
@@ -155,3 +156,4 @@ if (!(await read(guard, G.abi, "isVenue", [fobo])))
 console.log(
   `done: FoboAdapter ${fobo} is a venue. Add it to the app's bots config (adapters.fobo).`,
 );
+await verifyAfterDeploy([outFile]);
